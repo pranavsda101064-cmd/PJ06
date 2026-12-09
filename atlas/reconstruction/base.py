@@ -34,6 +34,10 @@ class ReconstructionConfig:
     num_threads: int = 4
     use_gpu: bool = False
     mesh: bool = False
+    # How many times to run incremental mapping before keeping the widest model.
+    # Mapping is not deterministic, so extra attempts rescue captures that would
+    # otherwise register only a handful of cameras. Preview trades that for speed.
+    mapping_attempts: int = 3
     timeout_s: int = 7200
     extra: dict[str, Any] = field(default_factory=dict)
 
@@ -46,6 +50,7 @@ PRESETS: dict[str, ReconstructionConfig] = {
         max_num_features=4096,
         run_dense="off",
         num_threads=4,
+        mapping_attempts=1,
     ),
     # Default: balanced, dense if the binary supports it.
     "standard": ReconstructionConfig(
@@ -65,6 +70,7 @@ PRESETS: dict[str, ReconstructionConfig] = {
         dense_max_image_size=1800,
         num_threads=6,
         mesh=True,
+        mapping_attempts=4,
     ),
 }
 

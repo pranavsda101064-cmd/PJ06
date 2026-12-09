@@ -98,9 +98,13 @@ class PycolmapReconstructor:
             _set(sift, max_num_features=config.max_num_features)
         else:  # very old releases keep SIFT options flat
             _set(extract, max_num_features=config.max_num_features)
+        # Sorted names, not a raw directory listing: COLMAP numbers images by the
+        # order it reads them, and NTFS does not promise a stable order. Unsorted,
+        # the same capture could register 17 cameras on one run and 2 on the next.
+        image_names = sorted(p.name for p in image_dir.iterdir() if p.is_file())
         self._call(
             mod.extract_features, "extract_features",
-            database_path=database_path, image_path=image_dir,
+            database_path=database_path, image_path=image_dir, image_names=image_names,
             reader_options=reader, extraction_options=extract, device=device,
         )
         self._check_cancel(cancel, "extract_features")
@@ -123,23 +127,49 @@ class PycolmapReconstructor:
         self._check_cancel(cancel, "match_features")
 
         # ---- incremental mapping
-        on_progress("sparse_sfm", 0.55, "pycolmap incremental mapping")
-        mapper_options = mod.IncrementalPipelineOptions()
-        _set(mapper_options, ba_use_gpu=bool(config.use_gpu))
+        # Mapping is not deterministic run to run: identical features and matches
+        # registered 17 of 33 cameras on one run and 3 on the next, because the seed
+        # pair and the order cameras are added changes how far growth gets before it
+        # stops. Rather than hope for a good draw, map a few times and keep the widest
+        # model. Attempts stop early once every camera is in.
+        attempts = max(1, int(config.mapping_attempts))
+        on_progress("sparse_sfm", 0.55, f"incremental mapping (up to {attempts} attempt(s))")
         self._check_cancel(cancel, "sparse_sfm")
-        try:
-            reconstructions = mod.incremental_mapping(
-                database_path=database_path,
-                image_path=image_dir,
-                output_path=sparse_root,
-                options=mapper_options,
-            )
-        except TypeError:
-            reconstructions = mod.incremental_mapping(database_path, image_dir, sparse_root)
-        except Exception as exc:
-            raise ReconstructionError("sparse_sfm", f"incremental mapping failed: {exc}")
+        best_dir: Path | None = None
+        best_images = -1
+        last_error: Exception | None = None
+        for attempt in range(1, attempts + 1):
+            self._check_cancel(cancel, "sparse_sfm")
+            options = mod.IncrementalPipelineOptions()
+            _set(options, ba_use_gpu=bool(config.use_gpu))
+            attempt_root = sparse_root / f"attempt{attempt}"
+            attempt_root.mkdir(parents=True, exist_ok=True)
+            try:
+                mod.incremental_mapping(
+                    database_path=database_path,
+                    image_path=image_dir,
+                    output_path=attempt_root,
+                    options=options,
+                )
+            except TypeError:
+                mod.incremental_mapping(database_path, image_dir, attempt_root)
+            except Exception as exc:
+                last_error = exc
+                continue
+            candidate = self._best_model_dir(attempt_root, 0)
+            if candidate is None:
+                continue
+            registered = len(read_model(candidate).images)
+            on_progress("sparse_sfm", 0.55 + 0.1 * attempt / attempts,
+                        f"attempt {attempt}/{attempts}: {registered} of {n_images} cameras")
+            if registered > best_images:
+                best_dir, best_images = candidate, registered
+            if best_images >= n_images:
+                break
+        if best_dir is None and last_error is not None:
+            raise ReconstructionError("sparse_sfm", f"incremental mapping failed: {last_error}")
 
-        model_dir = self._best_model_dir(sparse_root, reconstructions)
+        model_dir = best_dir
         if model_dir is None:
             # A bare "no reconstruction" leaves the operator guessing. Measure what
             # the matcher actually had to work with and say it in the message.
@@ -160,6 +190,8 @@ class PycolmapReconstructor:
             "engine": self.name,
             "colmap_version": f"pycolmap {self.version()}",
             "sparse_dir": str(model_dir),
+            # Densification re-reads the frames at the exact resolution SfM used.
+            "images_dir": str(image_dir),
             "model": model,
             "matcher": matcher,
             "gpu_note": "" if config.use_gpu else "CPU execution",
@@ -189,18 +221,25 @@ class PycolmapReconstructor:
             raise ReconstructionError(stage, f"{type(exc).__name__}: {exc}")
 
     @staticmethod
-    def _best_model_dir(sparse_root: Path, reconstructions: Any) -> Path | None:
+    def _best_model_dir(sparse_root: Path, reconstructions: Any = None) -> Path | None:
         candidates = [p for p in sorted(sparse_root.iterdir()) if p.is_dir()] if sparse_root.exists() else []
         best: Path | None = None
-        best_count = -1
+        best_rank = (-1, -1.0)
         for candidate in candidates:
             try:
                 model = read_model(candidate)
             except Exception:
                 continue
-            count = len(model.images)
-            if count > best_count:
-                best, best_count = candidate, count
+            if not len(model.images):
+                continue
+            # Camera count alone is not enough: a run can register many cameras and
+            # still collapse the geometry into a few millimetres, which looks like a
+            # success and renders as a single dot. Prefer models whose points are
+            # spread out relative to where the cameras stood.
+            spread = _geometry_spread(model)
+            rank = (1 if spread >= 1e-2 else 0, len(model.images))
+            if rank > best_rank:
+                best, best_rank = candidate, rank
         return best
 
     @staticmethod
@@ -209,6 +248,25 @@ class PycolmapReconstructor:
             raise ReconstructionError(stage, "cancelled by user")
 
 # ---------------------------------------------------------------- diagnostics
+
+
+def _geometry_spread(model: Any) -> float:
+    """Point-cloud diagonal divided by the spread of the camera centres.
+
+    A healthy reconstruction spans a comparable order of magnitude; a collapsed one
+    has points crammed into a dot while the cameras still moved metres apart.
+    """
+    import numpy as np
+
+    if len(model.points) < 2 or not len(model.images):
+        return 0.0
+    points = np.asarray(model.points, dtype=np.float64)
+    centres = np.array([im.center() for im in model.images.values()], dtype=np.float64)
+    point_diagonal = float(np.linalg.norm(points.max(axis=0) - points.min(axis=0)))
+    camera_spread = float(np.linalg.norm(centres.max(axis=0) - centres.min(axis=0)))
+    if camera_spread <= 1e-9:
+        return 0.0
+    return point_diagonal / camera_spread
 
 
 def _match_health(database_path: Path) -> dict[str, Any]:

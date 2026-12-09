@@ -20,6 +20,7 @@ import numpy as np
 
 from . import db, storage
 from .config import get_settings
+from .geometry import densify
 from .geometry import pointcloud as pc
 from .geometry.plyio import read_ply, write_ply
 from .geometry.scene import build_manifest
@@ -31,6 +32,9 @@ from .vision.ingest import image_abs_path, ingest_bytes
 
 MIN_REGISTERED_IMAGES = 3
 MIN_SPARSE_POINTS = 100
+# Point-cloud diagonal over camera-track span. A real solve spans a comparable order
+# of magnitude; below this the geometry has collapsed onto a point.
+MIN_SPREAD_RATIO = 0.01
 
 
 def _db() -> Path:
@@ -268,9 +272,34 @@ def run_reconstruction_job(ctx: JobContext, project_id: str, run_id: str, config
     else:
         points, colors, source = model.points.astype(np.float32), model.colors, "sparse_sfm"
         _run_log(run_id, "geometry", f"dense MVS unavailable: {result.get('dense_reason', 'not run')}", "warning")
+        # Sparse only. Fill out the surface SfM did prove, so the viewer is legible.
+        # This is densification, not stereo: the source stays "sparse_sfm" and the
+        # method is recorded, because no new depth is being invented here.
+        if len(model.points) >= 20:
+            ctx.progress("geometry", 0.89, f"densifying {len(model.points)} proven points")
+            # The densifier needs the images where they were at solve time.
+            dense_points, dense_colors, dense_notes = densify.densify(
+                model, result.get("images_dir") or image_dir, densify.DensifyConfig()
+            )
+            if len(dense_points) > len(points):
+                points, colors = dense_points, dense_colors
+                source = "sparse_sfm"
+                result["densify"] = dense_notes
+                _run_log(run_id, "geometry",
+                         f"densified {dense_notes.get('sparse_points', 0)} proven points to "
+                         f"{len(dense_points)} (interpolated {dense_notes.get('interpolated', 0)}, "
+                         f"imprinted {dense_notes.get('imprinted', 0)})")
+            else:
+                _run_log(run_id, "geometry",
+                         f"densification produced fewer points than the sparse model; kept the sparse model", "warning")
 
     ctx.progress("geometry", 0.90, f"processing {len(points)} points ({source})")
     points, colors = pc.remove_non_finite(np.asarray(points, dtype=np.float32), colors)
+    # A single slipped triangulation can stretch the bounds and starve every later
+    # stage, so bound the cloud against the proven geometry first.
+    points, colors, trimmed = densify.trim_outliers(points, colors, model.points)
+    if trimmed:
+        _run_log(run_id, "geometry", f"dropped {trimmed} point(s) far from the proven cloud")
     stats_raw = pc.bounds(points)
     voxel = max(1e-6, stats_raw.diagonal / 700.0)
     filt_pts, filt_cols = pc.voxel_downsample(points, colors, voxel)
@@ -320,6 +349,8 @@ def run_reconstruction_job(ctx: JobContext, project_id: str, run_id: str, config
                 "layout": "float32 xyz + uint8 rgb, stride 15 bytes",
                 "count": packed,
                 "ply": "scene/points.ply",
+                "method": "densified_sparse" if result.get("densify") else source,
+                "density_notes": result.get("densify"),
             },
             "mesh_ply": mesh_rel,
             # COLMAP sees staged file names; compare in that namespace, then map
@@ -338,7 +369,15 @@ def run_reconstruction_job(ctx: JobContext, project_id: str, run_id: str, config
         db_stats = ColmapCliReconstructor().read_database_stats(work_root / "database.db")
     registered = len(model.images)
     sparse_points = int(model.points.shape[0])
-    valid = registered >= MIN_REGISTERED_IMAGES and sparse_points >= MIN_SPARSE_POINTS
+    # A run can register every camera and still collapse the geometry into a dot.
+    # Measured against where the cameras stood, that is a failed solve, not a scene.
+    spread = densify.spread_ratio(model.points, [im.center() for im in model.images.values()])
+    collapsed = registered > 1 and spread < MIN_SPREAD_RATIO
+    valid = (
+        registered >= MIN_REGISTERED_IMAGES
+        and sparse_points >= MIN_SPARSE_POINTS
+        and not collapsed
+    )
     duration = time.time() - started
 
     with db.session(_db()) as conn:
@@ -394,11 +433,21 @@ def run_reconstruction_job(ctx: JobContext, project_id: str, run_id: str, config
         f"{len(filt_pts)} points in scene, {duration:.1f}s"
     )
     ctx.progress("done", 1.0, msg)
+    if collapsed:
+        _run_log(run_id, "validation",
+                 f"geometry collapsed: points span {spread:.4f} of the camera track", "error")
     if not valid:
         raise ReconstructionError(
             "validation",
-            f"reconstruction rejected: {registered} registered images (need >= {MIN_REGISTERED_IMAGES}) "
-            f"and {sparse_points} sparse points (need >= {MIN_SPARSE_POINTS})",
+            f"reconstruction rejected: {registered} registered images (need >= {MIN_REGISTERED_IMAGES}), "
+            f"{sparse_points} sparse points (need >= {MIN_SPARSE_POINTS})"
+            + (
+                " - the geometry collapsed to a point: the cameras pivoted without "
+                "moving, so there is no parallax to fix depth. Walk past the subject "
+                "instead of turning on the spot."
+                if collapsed
+                else ""
+            ),
         )
 
 

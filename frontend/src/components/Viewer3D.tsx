@@ -153,8 +153,11 @@ export default function Viewer3D({
         geo.setAttribute("position", new THREE.BufferAttribute(pos, 3));
         geo.setAttribute("color", new THREE.BufferAttribute(col, 3));
         const diag = scene.points.diagonal || 1;
+        // Density decides the point size: a sparse cloud needs bigger dots to read
+        // as a surface, while a dense one should stay fine instead of clumping.
+        const perPoint = diag / Math.cbrt(Math.max(count, 1));
         const mat = new THREE.PointsMaterial({
-          size: diag / 700,
+          size: Math.max(diag / 2200, Math.min(diag / 260, perPoint * 1.6)),
           vertexColors: true,
           sizeAttenuation: true,
         });
