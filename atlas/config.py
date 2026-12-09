@@ -1,0 +1,69 @@
+"""Runtime configuration.
+
+Everything is environment-driven so the same code runs on Windows (laptop) and
+Ubuntu ARM64 (Jetson Orin Nano) without edits.
+
+Environment variables
+---------------------
+ATLAS_DATA_ROOT     Root directory for projects, database and derived assets.
+ATLAS_COLMAP        Path to the COLMAP executable (default: "colmap" on PATH).
+ATLAS_ALLOW_GPU     "1" to let COLMAP use CUDA when it was built with it.
+ATLAS_HOST/PORT     Bind address for the API server.
+"""
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass
+from functools import lru_cache
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+
+
+def _bool(name: str, default: bool) -> bool:
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    return raw.strip().lower() in {"1", "true", "yes", "on"}
+
+
+@dataclass(frozen=True)
+class Settings:
+    data_root: Path
+    colmap_binary: str
+    allow_gpu: bool
+    host: str
+    port: int
+    max_upload_mb: int
+    max_frontend_points: int
+    worker_threads: int
+
+    @property
+    def db_path(self) -> Path:
+        return self.data_root / "atlas.db"
+
+    @property
+    def projects_dir(self) -> Path:
+        return self.data_root / "projects"
+
+
+@lru_cache(maxsize=1)
+def get_settings() -> Settings:
+    root = os.environ.get("ATLAS_DATA_ROOT")
+    data_root = Path(root).expanduser().resolve() if root else (REPO_ROOT / "data")
+    return Settings(
+        data_root=data_root,
+        colmap_binary=os.environ.get("ATLAS_COLMAP", "colmap"),
+        allow_gpu=_bool("ATLAS_ALLOW_GPU", False),
+        host=os.environ.get("ATLAS_HOST", "127.0.0.1"),
+        port=int(os.environ.get("ATLAS_PORT", "8000")),
+        max_upload_mb=int(os.environ.get("ATLAS_MAX_UPLOAD_MB", "512")),
+        max_frontend_points=int(os.environ.get("ATLAS_MAX_FRONTEND_POINTS", "1500000")),
+        worker_threads=int(os.environ.get("ATLAS_WORKERS", "1")),
+    )
+
+
+def ensure_data_root() -> Path:
+    settings = get_settings()
+    settings.projects_dir.mkdir(parents=True, exist_ok=True)
+    return settings.data_root
