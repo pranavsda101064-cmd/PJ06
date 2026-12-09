@@ -1,0 +1,105 @@
+"""Reconstruction adapter contract.
+
+Software architecture rule (spec section 9): the rest of ATLAS must never call
+COLMAP directly. Everything goes through Reconstructor, so the engine can later
+be swapped (CLI COLMAP, pycolmap, an external GPU worker, ...).
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Callable, Protocol
+
+
+class ReconstructionError(Exception):
+    """Raised when a reconstruction stage fails, with the stage name attached."""
+
+    def __init__(self, stage: str, message: str, tail: str = ""):
+        self.stage = stage
+        self.tail = tail
+        super().__init__(f"[{stage}] {message}")
+
+
+@dataclass
+class ReconstructionConfig:
+    preset: str = "standard"
+    max_image_size: int = 1600
+    max_num_features: int = 8192
+    single_camera: bool = True
+    matcher: str = "auto"              # auto | exhaustive | sequential
+    exhaustive_limit: int = 80
+    run_dense: str = "auto"            # auto | on | off
+    dense_max_image_size: int = 1200
+    geometric_consistency: bool = True
+    num_threads: int = 4
+    use_gpu: bool = False
+    mesh: bool = False
+    timeout_s: int = 7200
+    extra: dict[str, Any] = field(default_factory=dict)
+
+
+PRESETS: dict[str, ReconstructionConfig] = {
+    # Fast preview: small images, few features, sparse only.
+    "preview": ReconstructionConfig(
+        preset="preview",
+        max_image_size=1000,
+        max_num_features=4096,
+        run_dense="off",
+        num_threads=4,
+    ),
+    # Default: balanced, dense if the binary supports it.
+    "standard": ReconstructionConfig(
+        preset="standard",
+        max_image_size=1600,
+        max_num_features=8192,
+        run_dense="auto",
+        dense_max_image_size=1200,
+        num_threads=4,
+    ),
+    # Quality: larger images and dense + mesh where supported.
+    "high": ReconstructionConfig(
+        preset="high",
+        max_image_size=2400,
+        max_num_features=16384,
+        run_dense="on",
+        dense_max_image_size=1800,
+        num_threads=6,
+        mesh=True,
+    ),
+}
+
+
+ProgressFn = Callable[[str, float, str], None]
+
+
+class Reconstructor(Protocol):
+    name: str
+
+    def available(self) -> tuple[bool, str]:
+        """(usable, human readable reason when not usable)."""
+        ...
+
+    def run(
+        self,
+        image_dir: Path,
+        work_dir: Path,
+        config: ReconstructionConfig,
+        on_progress: ProgressFn,
+        cancel: Any,
+    ) -> dict[str, Any]:
+        """Execute the full pipeline and return a result dict of artefact paths."""
+        ...
+
+
+def build_reconstructor(prefer: str = "auto") -> Reconstructor:
+    """Pick the best available engine: CLI COLMAP first, then pycolmap."""
+    from .colmap_cli import ColmapCliReconstructor
+    from .pycolmap_backend import PycolmapReconstructor
+
+    if prefer in ("auto", "cli"):
+        cli = ColmapCliReconstructor()
+        if cli.available()[0]:
+            return cli
+        if prefer == "cli":
+            return cli
+    return PycolmapReconstructor()
