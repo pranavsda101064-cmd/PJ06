@@ -106,7 +106,13 @@ export type Scene = {
   }[];
   points: { count: number; bounds_min: number[]; bounds_max: number[]; extent: number[]; diagonal: number };
   metrics: { images_registered: number; sparse_points: number; mean_reprojection_error: number | null };
-  pointcloud?: { count: number; layout: string; binary: string };
+  pointcloud?: {
+    count: number;
+    layout: string;
+    binary: string;
+    method?: string;
+    density_notes?: { sparse_points?: number; interpolated?: number; imprinted?: number } | null;
+  };
   objects: SceneObject[];
   relationships: { subject_id: string; predicate: string; object_id: string; distance: number; confidence: number; rule: string }[];
   geometry_source?: string;

@@ -83,6 +83,13 @@ export default function Explorer({ projectId, onBack }: { projectId: string; onB
         </div>
         <div className="stat"><span>Geometry</span><b>{scene.geometry_source}</b></div>
         <div className="stat"><span>Scene v</span><b>{scene.version}</b></div>
+        {scene.pointcloud?.method === "densified_sparse" && (
+          <div className="hint small">
+            Sparse geometry filled out to {scene.points.count.toLocaleString()} points from{" "}
+            {(scene.pointcloud.density_notes?.sparse_points ?? scene.metrics.sparse_points).toLocaleString()} proven
+            points. No new depth invented: pixels were projected onto the solved surface.
+          </div>
+        )}
         {(scene.unregistered_images?.length ?? 0) > 0 && (
           <div className="alert warn small">{scene.unregistered_images?.length} image(s) failed to register - listed in the run log, not silently dropped.</div>
         )}
