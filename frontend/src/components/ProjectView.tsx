@@ -260,6 +260,13 @@ export default function ProjectView({
             Detect objects
           </button>
         </div>
+        {images.length < 2 && (
+          <p className="hint">
+            Reconstruction is unavailable with {images.length === 0 ? "no images" : "a single image"}: structure from
+            motion recovers depth from parallax, so it needs the same object seen from several positions. Walk along the
+            wagon side and take 15-40 overlapping photographs, or add a short video below.
+          </p>
+        )}
         <input className="input" value={prompts} onChange={(e) => setPrompts(e.target.value)} placeholder="object prompts, comma separated" />
         <p className="hint">
           Detection needs GroundingDINO/SAM 2 installed on this device. Without them ATLAS reports the missing dependency
