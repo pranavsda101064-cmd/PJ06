@@ -1,0 +1,9 @@
+# Optional accelerators. Install ONLY after checking that an aarch64 wheel exists
+# for your Python version (scripts/audit_jetson.sh reports wheel availability).
+#   - open3d   : faster point-cloud filtering; ATLAS falls back to NumPy
+#   - pycolmap : in-process COLMAP API; the CLI adapter is used otherwise
+#   - torch    : needed only for GroundingDINO / SAM 2 perception
+# open3d>=0.18
+# pycolmap>=0.6
+# torch
+# transformers

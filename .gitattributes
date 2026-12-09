@@ -1,0 +1,9 @@
+# Shell scripts must stay LF or they fail with 'bad interpreter' on Linux.
+* text=auto eol=lf
+*.sh text eol=lf
+*.py text eol=lf
+*.png binary
+*.jpg binary
+*.bin binary
+*.ply binary
+*.db binary

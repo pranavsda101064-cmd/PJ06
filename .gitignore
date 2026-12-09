@@ -1,0 +1,24 @@
+# runtime data (never committed)
+data/
+data*/
+*.db
+*.log
+*.db-wal
+*.db-shm
+
+# python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+*.egg-info/
+.pytest_cache/
+
+# node
+node_modules/
+frontend/node_modules/
+frontend/dist/assets/*.map
+
+# os
+.DS_Store
+Thumbs.db

@@ -1,0 +1,9 @@
+# ATLAS runtime dependencies - minimal, pure-Python or well-maintained aarch64 wheels.
+# Everything here installs from source on ARM64 if no wheel exists; nothing is
+# CUDA-specific and nothing is downloaded at import time.
+fastapi>=0.110
+uvicorn>=0.27
+python-multipart>=0.0.9
+numpy>=1.24
+pillow>=10.0
+psutil>=5.9
