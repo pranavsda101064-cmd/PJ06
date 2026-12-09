@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>PROJECT ATLAS - what is in the repo</title>
+<style>
+:root { --bg:#f7f7f5; --panel:#fff; --line:#e4e4df; --text:#1f2328; --muted:#6b7280; --accent:#33566f; --ok:#2f6f4f; --warn:#8a6a24; --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+html,body { margin:0; background:var(--bg); color:var(--text); font:14px/1.6 Inter, system-ui, -apple-system, "Segoe UI", sans-serif; }
+.wrap { max-width: 760px; margin: 0 auto; padding: 4px 0 32px; }
+h1 { font-size: 24px; letter-spacing:-0.02em; margin: 0 0 6px; }
+.sub { color: var(--muted); margin: 0 0 22px; }
+h2 { font-size: 11px; text-transform: uppercase; letter-spacing: 0.12em; color: var(--muted); margin: 26px 0 10px; font-weight: 600; }
+.row { display: grid; grid-template-columns: 250px 1fr; gap: 4px 18px; padding: 7px 0; border-bottom: 1px solid var(--line); font-size: 13px; }
+.row code { font-family: var(--mono); font-size: 11.5px; color: var(--accent); }
+.row span { color: var(--text); }
+.chips { display:flex; gap:6px; flex-wrap:wrap; margin-top:14px; }
+.chip { font-size:11px; border:1px solid var(--line); border-radius:999px; padding:2px 9px; color:var(--muted); }
+.chip.ok { color: var(--ok); border-color:#cfe0d6; }
+.chip.warn { color: var(--warn); border-color:#e6ddc4; }
+.note { font-size: 12px; color: var(--muted); border-left: 2px solid var(--line); padding-left: 12px; margin-top: 18px; }
+</style></head><body><div class="wrap">
+<h1>PROJECT ATLAS</h1>
+<p class="sub">Photograph-driven spatial intelligence for the edge, with a railway rolling-stock inspection layer on top.</p>
+<div class="chips"><span class="chip ok">84 tracked files</span><span class="chip ok">53 tests passing</span><span class="chip ok">3+1 commits</span><span class="chip warn">not pushed yet</span><span class="chip">Python 3.10+</span><span class="chip">React + Three.js</span><span class="chip">no cloud, no live camera</span></div>
+<h2>Pipeline - atlas/</h2>
+<div class="row"><code>vision/</code><span>Uploads and video decoding, sharpness and duplicate gating, thumbnail generation.</span></div>
+<div class="row"><code>reconstruction/</code><span>COLMAP CLI and pycolmap backends behind one interface, model parsing with the conventions written down, not guessed.</span></div>
+<div class="row"><code>geometry/</code><span>Point-cloud filtering in NumPy (Open3D when present), hand-written PLY IO, versioned scene manifests.</span></div>
+<div class="row"><code>perception/</code><span>Detector and segmenter wrappers, 2D to 3D fusion that keeps unsupported observations as 2D-only.</span></div>
+<div class="row"><code>jobs/</code><span>One worker thread, event log per job, cancellation that actually stops work.</span></div>
+<div class="row"><code>db.py</code><span>27 SQLite tables, versioned runs, nothing invalid ever becomes the current scene.</span></div>
+<div class="row"><code>api/app.py</code><span>FastAPI routes for capture, jobs, scene, models and the rail record.</span></div>
+<h2>Railway layer - atlas/rail/</h2>
+<div class="row"><code>domain.py</code><span>MVIS-aligned components and defect types, with ATLAS extensions marked as such.</span></div>
+<div class="row"><code>track.py</code><span>Travel frame from camera centres, chainage, height datum, gaps.</span></div>
+<div class="row"><code>inspection.py</code><span>Assembles vehicles, evidence-backed component states and defects from recorded observations.</span></div>
+<div class="row"><code>deliverables.py</code><span>Markdown report, JSON record, wagon register CSV, defect list CSV.</span></div>
+<h2>Interface - frontend/src/</h2>
+<div class="row"><code>Dashboard.tsx</code><span>Environments, capture verdicts, runtime capabilities.</span></div>
+<div class="row"><code>ProjectView.tsx</code><span>Upload images or video, quality analysis, reconstruction, perception.</span></div>
+<div class="row"><code>Explorer.tsx</code><span>Synchronised 3D points plus top-down 2D map, layers and coordinates shown honestly.</span></div>
+<div class="row"><code>RailInspector.tsx</code><span>Rolling-stock record: alerts, vehicles, component matrix, defects, exports.</span></div>
+<div class="row"><code>styles.css</code><span>Light neutral theme, colour reserved for severity.</span></div>
+<h2>Operations - scripts/ and docs/</h2>
+<div class="row"><code>audit_jetson.sh</code><span>Read-only hardware and software inventory for the device.</span></div>
+<div class="row"><code>setup_jetson.sh</code><span>No sudo, venv at ~/.atlas-venv, nothing downloaded at import time.</span></div>
+<div class="row"><code>run_atlas.sh</code><span>Edge defaults, optional LAN binding.</span></div>
+<div class="row"><code>docs/</code><span>13 documents: spec, architecture, pipeline, schema, coordinates, validation, compatibility, plan, setup, railway, log.</span></div>
+<h2>Tests - tests/</h2>
+<div class="row"><code>test_parsing, test_geometry</code><span>COLMAP conventions and geometry against known ground truth.</span></div>
+<div class="row"><code>test_vision, test_fusion</code><span>Ingest gating and 2D to 3D fusion rules.</span></div>
+<div class="row"><code>test_rail</code><span>Vocabulary, travel frame, datum, component states, defects, alerts, exports - 34 tests.</span></div>
+<p class="note">What it will not claim: distances in metres, georeferencing, a valid wagon check digit, or that a part is missing rather than simply not photographed. Every such limit is recorded in the output, not hidden in a docstring.</p>
+</div></body></html>

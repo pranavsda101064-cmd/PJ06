@@ -1,0 +1,88 @@
+{
+  "host": "DESKTOP-OCTJQ01",
+  "machine": "AMD64",
+  "python": "3.13.14",
+  "cpu_count": 16,
+  "generated_at": "2026-12-09T17:30:03",
+  "results": {
+    "voxel_downsample_1M": {
+      "median_s": 0.559,
+      "min_s": 0.559,
+      "max_s": 0.559,
+      "result": [
+        299995,
+        3
+      ]
+    },
+    "outlier_removal_1M": {
+      "median_s": 0.6502,
+      "min_s": 0.6502,
+      "max_s": 0.6502,
+      "result": [
+        292622,
+        3
+      ]
+    },
+    "pack_for_browser_1M": {
+      "median_s": 0.0048,
+      "min_s": 0.0047,
+      "max_s": 0.0049,
+      "result": 4500000
+    },
+    "ply_write_200k": {
+      "median_s": 0.0066,
+      "min_s": 0.0062,
+      "max_s": 0.0069,
+      "result": "\\tmp\\atlas_bench.ply"
+    },
+    "ply_read_200k": {
+      "median_s": 0.0105,
+      "min_s": 0.0061,
+      "max_s": 0.0148,
+      "result": 200000
+    },
+    "jpeg_decode_1600px": {
+      "median_s": 0.0003,
+      "min_s": 0.0002,
+      "max_s": 0.0089,
+      "result": [
+        1200,
+        1600
+      ]
+    },
+    "quality_analysis_1600px": {
+      "median_s": 0.0605,
+      "min_s": 0.0597,
+      "max_s": 0.0649,
+      "result": 5503.295
+    }
+  },
+  "reconstruction_engine": {
+    "name": "pycolmap",
+    "available": true,
+    "reason": "pycolmap 4.2.1"
+  },
+  "presets": {
+    "preview": {
+      "max_image_size": 1000,
+      "max_num_features": 4096,
+      "run_dense": "off",
+      "num_threads": 4
+    },
+    "standard": {
+      "max_image_size": 1600,
+      "max_num_features": 8192,
+      "run_dense": "auto",
+      "num_threads": 4
+    },
+    "high": {
+      "max_image_size": 2400,
+      "max_num_features": 16384,
+      "run_dense": "on",
+      "num_threads": 6
+    }
+  },
+  "ffmpeg": "C:\\Users\\ROG\\AppData\\Local\\Microsoft\\WinGet\\Packages\\Gyan.FFmpeg_Microsoft.Winget.Source_8wekyb3d8bbwe\\ffmpeg-8.1-full_build\\bin\\ffmpeg.EXE",
+  "colmap": null,
+  "peak_rss_mb": 112.4
+}
