@@ -141,14 +141,19 @@ class PycolmapReconstructor:
 
         model_dir = self._best_model_dir(sparse_root, reconstructions)
         if model_dir is None:
-            raise ReconstructionError(
-                "sparse_sfm",
-                "COLMAP produced no usable reconstruction - the views likely lack overlap or texture",
-            )
+            # A bare "no reconstruction" leaves the operator guessing. Measure what
+            # the matcher actually had to work with and say it in the message.
+            stats = _match_health(database_path)
+            raise ReconstructionError("sparse_sfm", _explain_failure(stats, n_images))
 
         model = read_model(model_dir)
         if len(model.images) < 2:
-            raise ReconstructionError("sparse_sfm", f"only {len(model.images)} images registered")
+            stats = _match_health(database_path)
+            raise ReconstructionError(
+                "sparse_sfm",
+                f"only {len(model.images)} of {n_images} images registered - "
+                + _explain_failure(stats, n_images, registered=len(model.images)),
+            )
 
         on_progress("parse_model", 0.70, f"{len(model.images)} cameras, {len(model.points)} points")
         return {
@@ -202,3 +207,94 @@ class PycolmapReconstructor:
     def _check_cancel(cancel: Any, stage: str) -> None:
         if cancel is not None and getattr(cancel, "is_set", lambda: False)():
             raise ReconstructionError(stage, "cancelled by user")
+
+# ---------------------------------------------------------------- diagnostics
+
+
+def _match_health(database_path: Path) -> dict[str, Any]:
+    """Read the COLMAP database to see what matching actually produced.
+
+    Returns raw counts only: how many keypoints each image got, how many image
+    pairs were matched and how strong the strongest pairs were. Failure advice is
+    derived from these numbers, never assumed.
+    """
+    import sqlite3
+
+    stats: dict[str, Any] = {
+        "keypoints": [],
+        "pairs": 0,
+        "pairs_weak": 0,
+        "best_matches": 0,
+        "usable": False,
+    }
+    if not database_path.exists():
+        return stats
+    try:
+        conn = sqlite3.connect(str(database_path))
+        try:
+            # "rows" is a reserved word in newer SQLite, so it arrives as a tuple.
+            for _image_id, rows in conn.execute("SELECT image_id, rows FROM keypoints"):
+                stats["keypoints"].append(int(rows[0] if isinstance(rows, tuple) else rows or 0))
+            for rows in conn.execute("SELECT rows FROM matches"):
+                count = int(rows[0] if isinstance(rows, tuple) else rows or 0)
+                stats["pairs"] += 1
+                stats["best_matches"] = max(stats["best_matches"], count)
+                if count < 15:
+                    stats["pairs_weak"] += 1
+            stats["usable"] = True
+        finally:
+            conn.close()
+    except sqlite3.Error:
+        # A partially written database is not worth failing a second time over.
+        pass
+    return stats
+
+
+def _explain_failure(
+    stats: dict[str, Any],
+    n_images: int,
+    registered: int = 0,
+) -> str:
+    """Turn matcher statistics into the most likely cause and a next step."""
+    parts: list[str] = []
+    if registered:
+        parts.append(f"only {registered} of {n_images} images could be placed")
+    else:
+        parts.append(f"no camera could be placed for any of the {n_images} images")
+
+    keypoints = [k for k in stats.get("keypoints", []) if k > 0]
+    if keypoints:
+        keypoints.sort()
+        median = keypoints[len(keypoints) // 2]
+        parts.append(
+            f"SIFT found {sum(keypoints):,} keypoints across {len(keypoints)} images "
+            f"(median {median:,}, lowest {keypoints[0]:,})"
+        )
+    elif stats.get("usable"):
+        parts.append("no keypoints survived extraction")
+
+    pairs = stats.get("pairs", 0)
+    if pairs:
+        parts.append(
+            f"{pairs} image pair(s) matched, strongest {stats.get('best_matches', 0)} correspondences, "
+            f"{stats.get('pairs_weak', 0)} pair(s) below 15"
+        )
+
+    median_best = stats.get("best_matches", 0)
+    if keypoints and keypoints[len(keypoints) // 2] < 400:
+        why = "the frames carry too little detail to track - they are blurred, over-exposed, or the subject is smooth and untextured"
+    elif keypoints and median_best < 40:
+        why = (
+            "detail is plentiful but it does not repeat between frames - this is what smooth same-coloured "
+            "surfaces look like (repeating panels, plain floor, a single object seen from unrelated angles)"
+        )
+    elif pairs and stats.get("pairs_weak", 0) == pairs:
+        why = "no two views share enough of the same surface - the camera moved too far, or the images show different things"
+    elif pairs == 0:
+        why = "the views never matched at all, so they probably do not overlap"
+    elif registered and registered < max(3, n_images // 2):
+        why = "the matched geometry is inconsistent - a wide or sideways baseline with too few frames is the usual cause"
+    else:
+        why = "the views overlap too weakly to triangulate reliably"
+
+    return "; ".join(parts) + ". Likely cause: " + why + "."
