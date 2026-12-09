@@ -1,0 +1,575 @@
+"""End-to-end ATLAS pipeline stages.
+
+Stage order (spec section 5):
+    ingest -> quality -> prepare -> features -> match -> SfM -> dense -> geometry
+           -> perception -> 2D-to-3D fusion -> persistent scene version
+
+Every stage records what it actually produced. A run that fails validation is
+stored but flagged invalid, so it can never replace a previous good version.
+"""
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import time
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+
+from . import db, storage
+from .config import get_settings
+from .geometry import pointcloud as pc
+from .geometry.plyio import read_ply, write_ply
+from .geometry.scene import build_manifest
+from .jobs.runner import JobContext, job_runner
+from .reconstruction import PRESETS, ReconstructionConfig, ReconstructionError, build_reconstructor
+from .reconstruction.colmap_cli import ColmapCliReconstructor
+from .vision import quality
+from .vision.ingest import image_abs_path, ingest_bytes
+
+MIN_REGISTERED_IMAGES = 3
+MIN_SPARSE_POINTS = 100
+
+
+def _db() -> Path:
+    return get_settings().db_path
+
+
+def _run_log(run_id: str, stage: str, message: str, level: str = "info") -> None:
+    with db.session(_db()) as conn:
+        db.insert(conn, "reconstruction_logs", {
+            "id": db.new_id(), "run_id": run_id, "stage": stage, "level": level,
+            "message": message[:4000], "created_at": db.utcnow(),
+        })
+
+
+def _update_run(run_id: str, **values: Any) -> None:
+    with db.session(_db()) as conn:
+        db.update(conn, "reconstruction_runs", "id", run_id, values)
+
+
+def _peak_rss_mb() -> float | None:
+    try:
+        import psutil  # type: ignore
+
+        return round(psutil.Process(os.getpid()).memory_info().rss / (1024 * 1024), 1)
+    except Exception:
+        return None
+
+
+# --------------------------------------------------------------------- quality
+def run_quality_job(ctx: JobContext, project_id: str) -> None:
+    ctx.progress("quality", 0.05, "reading ingested images")
+    with db.session(_db()) as conn:
+        images = db.query_all(conn, "SELECT * FROM image_assets WHERE project_id = ? ORDER BY created_at", (project_id,))
+    if not images:
+        raise ValueError("project has no images")
+
+    items = [(img["id"], image_abs_path(img)) for img in images]
+    ctx.progress("quality", 0.2, f"analysing {len(items)} images (blur, exposure, texture, duplicates)")
+    results = quality.analyse_collection(items)
+    summary = quality.coverage_summary(results)
+
+    with db.session(_db()) as conn:
+        for image_id, res in results.items():
+            db.insert(conn, "image_quality_reports", {
+                "id": db.new_id(), "image_id": image_id, "run_id": ctx.run_id,
+                "blur_score": res.get("blur_score"),
+                "exposure_score": res.get("exposure_score"),
+                "texture_score": res.get("texture_score"),
+                "duplicate_of": res.get("duplicate_of"),
+                "flags_json": db.dumps(res.get("flags", [])),
+                "created_at": db.utcnow(),
+            })
+            db.update(conn, "image_assets", "id", image_id, {"status": "analysed"})
+            if res.get("duplicate_of"):
+                db.update(conn, "image_assets", "id", image_id, {"status": "duplicate"})
+        project = db.query_one(conn, "SELECT metadata_json FROM projects WHERE id = ?", (project_id,))
+        meta = json.loads(project["metadata_json"]) if project else {}
+        meta["quality_summary"] = summary
+        db.update(conn, "projects", "id", project_id,
+                  {"metadata_json": db.dumps(meta), "updated_at": db.utcnow()})
+
+    ctx.progress("quality", 1.0, f"verdict={summary['verdict']}; {len(summary['warnings'])} warning(s)")
+
+
+# ------------------------------------------------------------- video ingest
+def run_video_job(
+    ctx: JobContext,
+    project_id: str,
+    video_path: Path,
+    max_frames: int = 60,
+    max_size: int = 1600,
+    auto_quality: bool = True,
+) -> None:
+    """Decode a video once, keep the usable frames, then analyse them.
+
+    Video is the second (and last) accepted input type. Frames are bounded at
+    decode time so a 4K clip never materialises at full resolution in RAM.
+    """
+    from .vision import video as vid
+
+    ctx.progress("video", 0.02, f"probing {video_path.name}")
+    info = vid.probe_video(video_path)  # raises VideoError when ffmpeg is missing
+    ctx.log("video", f"{video_path.name}: {info.duration_s:.1f}s {info.width}x{info.height} @ {info.fps:.2f} fps")
+
+    frames_dir = storage.project_dir(project_id) / "video_frames" / video_path.stem
+    frames = vid.extract_frames(
+        video_path,
+        frames_dir,
+        max_frames=max_frames,
+        max_size=max_size,
+        on_progress=lambda p, m: ctx.progress("video", 0.05 + 0.55 * p, m),
+        cancel=ctx.cancel_event,
+    )
+    ctx.raise_if_cancelled("video")
+
+    ctx.progress("video", 0.62, f"scoring {len(frames)} frames for sharpness and duplicates")
+    kept, report = vid.select_frames(frames, max_frames=max_frames)
+    ctx.log("video", f"frame selection: {report}")
+
+    ingested = 0
+    with db.session(_db()) as conn:
+        for idx, frame in enumerate(kept):
+            try:
+                row, created = ingest_bytes(conn, project_id, f"{video_path.stem}_{idx:03d}.jpg", frame.read_bytes(),
+                                            source_kind="video_frame")
+            except Exception as exc:
+                ctx.log("video", f"frame {frame.name} rejected: {exc}", level="warning")
+                continue
+            if created:
+                ingested += 1
+    ctx.progress("video", 0.85, f"ingested {ingested} new frames ({report['rejected_duplicate']} duplicates, {report['rejected_blur']} unsharp dropped)")
+
+    with db.session(_db()) as conn:
+        project = db.query_one(conn, "SELECT metadata_json FROM projects WHERE id = ?", (project_id,))
+        meta = json.loads(project["metadata_json"]) if project else {}
+        meta["last_video"] = {"name": video_path.name, **info.as_dict(), "selection": report, "ingested": ingested}
+        db.update(conn, "projects", "id", project_id,
+                  {"metadata_json": db.dumps(meta), "updated_at": db.utcnow(), "status": "ingested"})
+
+    if auto_quality and ingested:
+        ctx.progress("video", 0.9, "analysing extracted frames")
+        run_quality_job(ctx, project_id)
+    else:
+        ctx.progress("video", 1.0, f"no new frames ingested from {video_path.name}")
+
+
+# -------------------------------------------------------------- reconstruction
+def create_run(project_id: str, preset: str, overrides: dict[str, Any] | None = None) -> tuple[str, ReconstructionConfig]:
+    if preset not in PRESETS:
+        raise ValueError(f"unknown preset '{preset}' (choose from {sorted(PRESETS)})")
+    base = PRESETS[preset]
+    config = ReconstructionConfig(**base.__dict__)
+    settings = get_settings()
+    config.use_gpu = settings.allow_gpu
+    for key, value in (overrides or {}).items():
+        if not hasattr(config, key):
+            raise ValueError(f"unknown config field '{key}'")
+        setattr(config, key, value)
+
+    run_id = db.new_id()
+    with db.session(_db()) as conn:
+        db.insert(conn, "reconstruction_runs", {
+            "id": run_id, "project_id": project_id, "label": preset, "preset": preset,
+            "config_json": db.dumps({k: v for k, v in config.__dict__.items() if k != "extra"}),
+            "status": "queued", "stage": "queued", "created_at": db.utcnow(),
+        })
+    return run_id, config
+
+
+def run_reconstruction_job(ctx: JobContext, project_id: str, run_id: str, config: ReconstructionConfig) -> None:
+    started = time.time()
+    _update_run(run_id, status="running", stage="prepare", started_at=db.utcnow())
+
+    with db.session(_db()) as conn:
+        images = db.query_all(conn, "SELECT * FROM image_assets WHERE project_id = ? ORDER BY created_at", (project_id,))
+    if len(images) < 2:
+        raise ValueError(f"need at least 2 images, project has {len(images)}")
+
+    ctx.progress("prepare", 0.02, f"preparing {len(images)} images for COLMAP")
+    work_root = storage.colmap_dir(project_id, run_id)
+    image_dir = work_root / "images"
+    image_dir.mkdir(parents=True, exist_ok=True)
+    name_by_stored: dict[str, dict[str, Any]] = {}
+    for img in images:
+        src = image_abs_path(img)
+        dst = image_dir / src.name
+        if not dst.exists():
+            try:
+                os.link(src, dst)
+            except OSError:
+                shutil.copy2(src, dst)
+        name_by_stored[src.name] = img
+    _run_log(run_id, "prepare", f"{len(images)} images staged in {image_dir}")
+
+    ctx.raise_if_cancelled("prepare")
+    ctx.progress("reconstruct", 0.05, "selecting reconstruction engine")
+    reconstructor = build_reconstructor()
+    ok, reason = reconstructor.available()
+    if not ok:
+        raise ReconstructionError("setup", reason)
+
+    def on_progress(stage: str, frac: float, message: str) -> None:
+        overall = 0.05 + 0.80 * min(1.0, max(0.0, frac))
+        ctx.progress(stage, overall, message)
+        _update_run(run_id, stage=stage)
+
+    result = reconstructor.run(image_dir, work_root, config, on_progress, ctx.cancel_event)
+    model = result["model"]
+    ctx.raise_if_cancelled("sparse_sfm")
+    ctx.progress("geometry", 0.86, "parsing COLMAP model and extracting camera poses")
+    _run_log(run_id, "sparse_sfm", f"model at {result['sparse_dir']}: {len(model.images)} cameras, {model.points.shape[0]} points")
+
+    engine_used = result.get("engine", reconstructor.name)
+
+    # ---- camera poses
+    with db.session(_db()) as conn:
+        db.insert(conn, "camera_models", {
+            "id": db.new_id(), "project_id": project_id,
+            "model": ",".join(sorted({c.model for c in model.cameras.values()})) or "unknown",
+            "width": next(iter(model.cameras.values())).width if model.cameras else 0,
+            "height": next(iter(model.cameras.values())).height if model.cameras else 0,
+            "params_json": db.dumps([c.as_dict() for c in model.cameras.values()]),
+        })
+        for image in model.images.values():
+            asset_id = name_by_stored.get(image.name, {}).get("id")
+            db.insert(conn, "camera_poses", {
+                "id": db.new_id(), "run_id": run_id, "image_id": asset_id, "image_name": image.name,
+                "qw": float(image.qvec[0]), "qx": float(image.qvec[1]),
+                "qy": float(image.qvec[2]), "qz": float(image.qvec[3]),
+                "tx": float(image.tvec[0]), "ty": float(image.tvec[1]), "tz": float(image.tvec[2]),
+                "registered": 1,
+            })
+        registered_model_names = {im.name for im in model.images.values()}
+        for stored_name, img in name_by_stored.items():
+            if stored_name not in registered_model_names:
+                db.insert(conn, "camera_poses", {
+                    "id": db.new_id(), "run_id": run_id, "image_id": img["id"],
+                    "image_name": img["original_name"], "registered": 0,
+                })
+
+    # ---- geometry
+    own_points = False
+    dense_ply = result.get("dense_ply")
+    if dense_ply and Path(dense_ply).exists():
+        ctx.progress("geometry", 0.88, "loading COLMAP dense point cloud")
+        cloud = read_ply(Path(dense_ply))
+        points, colors, source = cloud.points, cloud.colors, "dense_mvs"
+        with db.session(_db()) as conn:
+            db.insert(conn, "point_cloud_assets", {
+                "id": db.new_id(), "run_id": run_id, "kind": "dense_raw",
+                "path": storage.rel_to_data_root(Path(dense_ply)),
+                "checksum": storage.sha256_file(Path(dense_ply)),
+                "point_count": int(len(points)), "format": "ply", "created_at": db.utcnow(),
+            })
+    else:
+        points, colors, source = model.points.astype(np.float32), model.colors, "sparse_sfm"
+        _run_log(run_id, "geometry", f"dense MVS unavailable: {result.get('dense_reason', 'not run')}", "warning")
+
+    ctx.progress("geometry", 0.90, f"processing {len(points)} points ({source})")
+    points, colors = pc.remove_non_finite(np.asarray(points, dtype=np.float32), colors)
+    stats_raw = pc.bounds(points)
+    voxel = max(1e-6, stats_raw.diagonal / 700.0)
+    filt_pts, filt_cols = pc.voxel_downsample(points, colors, voxel)
+    filt_pts, filt_cols, removed = pc.statistical_outlier_removal(filt_pts, filt_cols, nb_neighbors=16, std_ratio=2.0)
+    ctx.raise_if_cancelled("geometry")
+
+    scene = storage.scene_dir(project_id, run_id)
+    filtered_ply = scene / "points.ply"
+    write_ply(filtered_ply, filt_pts, filt_cols)
+    blob, packed = pc.pack_for_browser(filt_pts, filt_cols, get_settings().max_frontend_points)
+    (scene / "points.bin").write_bytes(blob)
+
+    mesh_rel = None
+    mesh_ply = result.get("mesh_ply")
+    if mesh_ply and Path(mesh_ply).exists():
+        mesh_dest = scene / "mesh.ply"
+        shutil.copy2(mesh_ply, mesh_dest)
+        mesh_rel = storage.rel_to_data_root(mesh_dest)
+        with db.session(_db()) as conn:
+            db.insert(conn, "mesh_assets", {
+                "id": db.new_id(), "run_id": run_id, "kind": "poisson", "path": mesh_rel,
+                "checksum": storage.sha256_file(mesh_dest), "triangles": None,
+                "format": "ply", "created_at": db.utcnow(),
+            })
+
+    with db.session(_db()) as conn:
+        db.insert(conn, "point_cloud_assets", {
+            "id": db.new_id(), "run_id": run_id, "kind": "filtered",
+            "path": storage.rel_to_data_root(filtered_ply),
+            "checksum": storage.sha256_file(filtered_ply),
+            "point_count": int(len(filt_pts)), "format": "ply", "created_at": db.utcnow(),
+        })
+
+    # ---- manifest
+    stats = pc.bounds(filt_pts)
+    manifest = build_manifest(
+        model, filt_pts,
+        scale_status="relative",
+        units="reconstruction_units",
+        extra={
+            "run_id": run_id,
+            "geometry_source": source,
+            "dense_status": result.get("dense_status"),
+            "dense_reason": result.get("dense_reason"),
+            "pointcloud": {
+                "binary": "scene/points.bin",
+                "layout": "float32 xyz + uint8 rgb, stride 15 bytes",
+                "count": packed,
+                "ply": "scene/points.ply",
+            },
+            "mesh_ply": mesh_rel,
+            # COLMAP sees staged file names; compare in that namespace, then map
+            # back to the names the operator uploaded.
+            "unregistered_images": sorted(
+                img["original_name"] for img in images
+                if Path(img["stored_path"]).name not in registered_model_names
+            ),
+        },
+    )
+    (scene / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+
+    # ---- metrics + validity gate
+    db_stats: dict[str, Any] = {}
+    if engine_used == "colmap_cli":
+        db_stats = ColmapCliReconstructor().read_database_stats(work_root / "database.db")
+    registered = len(model.images)
+    sparse_points = int(model.points.shape[0])
+    valid = registered >= MIN_REGISTERED_IMAGES and sparse_points >= MIN_SPARSE_POINTS
+    duration = time.time() - started
+
+    with db.session(_db()) as conn:
+        db.insert(conn, "reconstruction_metrics", {
+            "run_id": run_id,
+            "images_total": len(images),
+            "images_registered": registered,
+            "images_failed": len(images) - registered,
+            "sparse_points": sparse_points,
+            "dense_points": int(len(points)),
+            "filtered_points": int(len(filt_pts)),
+            "cameras": len(model.cameras),
+            "mean_reprojection_error": model.mean_reprojection_error,
+            "features_total": db_stats.get("keypoints"),
+            "matches_verified": db_stats.get("verified_inliers"),
+            "duration_s": round(duration, 2),
+            "peak_rss_mb": _peak_rss_mb(),
+            "notes_json": db.dumps({
+                "engine": engine_used,
+                "matcher": result.get("matcher"),
+                "colmap_version": result.get("colmap_version"),
+                "dense_status": result.get("dense_status"),
+                "dense_reason": result.get("dense_reason"),
+                "gpu_note": result.get("gpu_note"),
+                "outlier_points_removed": removed,
+                "voxel_size": voxel,
+                "colmap_db": db_stats,
+            }),
+        })
+        prev = db.query_one(
+            conn,
+            "SELECT id FROM reconstruction_runs WHERE project_id = ? AND is_valid = 1 AND id != ? ORDER BY finished_at DESC LIMIT 1",
+            (project_id, run_id),
+        )
+        version = (db.query_one(conn, "SELECT COALESCE(MAX(version), 0) AS v FROM scene_versions WHERE project_id = ?", (project_id,)) or {"v": 0})["v"] + 1
+        if valid:
+            manifest_path = scene / "manifest.json"
+            db.insert(conn, "scene_versions", {
+                "id": db.new_id(), "project_id": project_id, "run_id": run_id, "version": version,
+                "manifest": json.dumps(manifest), "checksum": storage.sha256_file(manifest_path),
+                "created_at": db.utcnow(),
+            })
+        db.update(conn, "reconstruction_runs", "id", run_id, {
+            "status": "completed" if valid else "invalid",
+            "stage": "done", "finished_at": db.utcnow(), "is_valid": 1 if valid else 0,
+        })
+        if prev and valid:
+            db.update(conn, "reconstruction_runs", "id", prev["id"], {"superseded_by": run_id})
+        db.update(conn, "projects", "id", project_id, {"status": "reconstructed", "updated_at": db.utcnow()})
+
+    msg = (
+        f"{registered}/{len(images)} images registered, {sparse_points} sparse points, "
+        f"{len(filt_pts)} points in scene, {duration:.1f}s"
+    )
+    ctx.progress("done", 1.0, msg)
+    if not valid:
+        raise ReconstructionError(
+            "validation",
+            f"reconstruction rejected: {registered} registered images (need >= {MIN_REGISTERED_IMAGES}) "
+            f"and {sparse_points} sparse points (need >= {MIN_SPARSE_POINTS})",
+        )
+
+
+# ------------------------------------------------------------------- semantics
+def run_perception_job(ctx: JobContext, project_id: str, run_id: str, prompts: list[str], max_images: int = 12) -> None:
+    from .perception.detector import build_detector
+    from .perception.fusion import Observation, derive_relationships, fuse_observations
+    from .perception.segmenter import build_segmenter, save_mask
+
+    with db.session(_db()) as conn:
+        run = db.query_one(conn, "SELECT * FROM reconstruction_runs WHERE id = ?", (run_id,))
+        scene_rows = db.query_all(conn, "SELECT * FROM scene_versions WHERE run_id = ?", (run_id,))
+        poses = db.query_all(conn, "SELECT * FROM camera_poses WHERE run_id = ? AND registered = 1", (run_id,))
+        images = {i["original_name"]: i for i in db.query_all(conn, "SELECT * FROM image_assets WHERE project_id = ?", (project_id,))}
+    if not run or not scene_rows:
+        raise ValueError("perception needs a valid reconstruction for this run")
+    if not poses:
+        raise ValueError("no registered camera poses for this run")
+
+    detector = build_detector()
+    ok, reason = detector.available()
+    if not ok:
+        raise RuntimeError(reason)
+    segmenter = build_segmenter()
+    seg_ok, seg_reason = segmenter.available()
+
+    scene = storage.scene_dir(project_id, run_id)
+    manifest = json.loads((scene / "manifest.json").read_text(encoding="utf-8"))
+    from .reconstruction.parsing import read_model
+
+    model = read_model(_find_model_dir(project_id, run_id))
+    points = read_ply(scene / "points.ply").points
+
+    observations: list[Observation] = []
+    image_rows = [p for p in poses if p["image_name"] in images][:max_images]
+    for idx, pose in enumerate(image_rows):
+        ctx.raise_if_cancelled("perception")
+        asset = images[pose["image_name"]]
+        path = image_abs_path(asset)
+        ctx.progress("perception", 0.05 + 0.55 * idx / max(1, len(image_rows)), f"detecting in {pose['image_name']}")
+        try:
+            detections = detector.detect(path, prompts, threshold=0.30)
+        except Exception as exc:
+            ctx.log("perception", f"detection failed on {pose['image_name']}: {exc}", "warning")
+            continue
+
+        masks = []
+        if seg_ok and detections:
+            try:
+                masks = segmenter.segment(path, [d.box for d in detections])
+            except Exception as exc:
+                ctx.log("perception", f"segmentation failed on {pose['image_name']}: {exc}", "warning")
+                masks = []
+
+        for det_idx, det in enumerate(detections):
+            obs_id = db.new_id()
+            mask_path = None
+            if det_idx < len(masks):
+                mask_path = storage.scene_dir(project_id, run_id) / "masks" / f"{obs_id}.png"
+                try:
+                    save_mask(masks[det_idx], mask_path)
+                    mask_rel = storage.rel_to_data_root(mask_path)
+                except Exception:
+                    mask_rel = None
+            else:
+                mask_rel = None
+            with db.session(_db()) as conn:
+                db.insert(conn, "object_observations", {
+                    "id": obs_id, "object_id": None, "image_id": asset["id"], "run_id": run_id,
+                    "label": det.label, "confidence": det.confidence,
+                    "bbox_json": db.dumps(list(det.box)),
+                    "mask_path": mask_rel,
+                    "model_name": detector.name, "model_version": detector.version,
+                    "status": "2d_only", "depth_samples": 0, "created_at": db.utcnow(),
+                })
+                if mask_rel:
+                    db.insert(conn, "semantic_masks", {
+                        "id": db.new_id(), "observation_id": obs_id, "path": mask_rel,
+                        "checksum": storage.sha256_file(mask_path), "format": "png",
+                    })
+            observations.append(Observation(
+                image_name=pose["image_name"], label=det.label, confidence=det.confidence,
+                box=det.box, observation_id=obs_id,
+            ))
+
+    ctx.progress("fusion", 0.65, f"fusing {len(observations)} observations into 3D")
+    diag = float(manifest.get("points", {}).get("diagonal") or 0.0) or 1.0
+    objects, orphans = fuse_observations(observations, model, points, diag, db.new_id)
+
+    with db.session(_db()) as conn:
+        for obj in objects:
+            db.insert(conn, "spatial_objects", {
+                "id": obj.id, "project_id": project_id, "run_id": run_id, "class_name": obj.label,
+                "centroid_x": float(obj.centroid[0]), "centroid_y": float(obj.centroid[1]),
+                "centroid_z": float(obj.centroid[2]),
+                "bbox_json": db.dumps({
+                    "min": [float(v) for v in obj.bbox_min],
+                    "max": [float(v) for v in obj.bbox_max],
+                }),
+                "observation_count": obj.observation_count,
+                "detection_confidence": obj.detection_confidence,
+                "identity_confidence": obj.identity_confidence,
+                "provenance_json": db.dumps({"engine": "atlas_fusion_v1", "detector": detector.name,
+                                             "segmenter": segmenter.name if seg_ok else None}),
+                "created_at": db.utcnow(), "last_observed_at": db.utcnow(),
+            })
+        for rel in derive_relationships(objects, diag, db.new_id):
+            db.insert(conn, "spatial_relationships", {"project_id": project_id, **rel})
+
+    # Link observations to their fused object where 3D evidence existed.
+    with db.session(_db()) as conn:
+        for obj in objects:
+            for obs in obj.observations:
+                if obs.observation_id:
+                    db.update(conn, "object_observations", "id", obs.observation_id, {
+                        "object_id": obj.id, "status": "3d_fused", "depth_samples": obs.support_points,
+                    })
+        for obs in orphans:
+            if obs.observation_id:
+                db.update(conn, "object_observations", "id", obs.observation_id, {
+                    "status": "2d_only", "depth_samples": obs.support_points,
+                })
+    ctx.progress("fusion", 0.9, "linking observations")
+
+    manifest["objects"] = [o.as_dict() for o in objects]
+    manifest["orphan_observations"] = len(orphans)
+    manifest["perception"] = {
+        "detector": detector.name, "detector_version": detector.version,
+        "segmenter": segmenter.name if seg_ok else None,
+        "segmenter_reason": None if seg_ok else seg_reason,
+        "objects_with_geometry": len(objects),
+        "observations_total": len(observations),
+    }
+    (scene / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+    with db.session(_db()) as conn:
+        db.update(conn, "scene_versions", "run_id", run_id, {"manifest": json.dumps(manifest)})
+
+    ctx.progress("done", 1.0, f"{len(objects)} object(s) with 3D geometry, {len(orphans)} observation(s) kept 2D-only")
+
+
+def _find_model_dir(project_id: str, run_id: str) -> Path:
+    base = storage.colmap_dir(project_id, run_id) / "sparse"
+    candidates = [p for p in base.iterdir() if p.is_dir() and (p / "images.bin").exists()]
+    if not candidates:
+        raise FileNotFoundError(f"no sparse model for run {run_id}")
+    return max(candidates, key=lambda p: (p / "images.bin").stat().st_size)
+
+
+# ------------------------------------------------------------------ job launchers
+def start_quality_job(project_id: str) -> str:
+    ctx = job_runner.create_job(project_id, "quality")
+    job_runner.submit(ctx, lambda c: run_quality_job(c, project_id))
+    return ctx.job_id
+
+
+def start_video_job(project_id: str, video_path: Path, max_frames: int = 60, max_size: int = 1600) -> str:
+    ctx = job_runner.create_job(project_id, "video")
+    job_runner.submit(ctx, lambda c: run_video_job(c, project_id, video_path, max_frames, max_size))
+    return ctx.job_id
+
+
+def start_reconstruction_job(project_id: str, preset: str, overrides: dict[str, Any] | None = None) -> tuple[str, str]:
+    run_id, config = create_run(project_id, preset, overrides)
+    ctx = job_runner.create_job(project_id, "reconstruction", run_id=run_id)
+    with db.session(_db()) as conn:
+        db.update(conn, "reconstruction_runs", "id", run_id, {"job_id": ctx.job_id})
+    job_runner.submit(ctx, lambda c: run_reconstruction_job(c, project_id, run_id, config))
+    return ctx.job_id, run_id
+
+
+def start_perception_job(project_id: str, run_id: str, prompts: list[str], max_images: int = 12) -> str:
+    ctx = job_runner.create_job(project_id, "perception", run_id=run_id)
+    job_runner.submit(ctx, lambda c: run_perception_job(c, project_id, run_id, prompts, max_images))
+    return ctx.job_id
