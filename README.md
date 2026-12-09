@@ -1,1 +1,66 @@
-# PJ06
+# PROJECT ATLAS
+
+Photograph-driven spatial intelligence, built to run on an NVIDIA Jetson Orin Nano
+(8 GB) - and honestly to report what that hardware can and cannot do.
+
+Upload overlapping photographs or a video of one environment. ATLAS reconstructs
+verified camera poses and a real point cloud with COLMAP, filters the geometry, and
+opens it in a synchronised 3D view and top-down 2D map.
+
+## Principles
+
+- **Edge only.** No cloud calls, no live cameras, no external sensors.
+- **Real geometry only.** Every scene version traces to a COLMAP model on disk.
+- **Relative scale only.** Nothing is labelled in metres, because nothing is metric.
+- **Failure is legible.** A stage that cannot run says so, with a reason.
+
+## Quick start
+
+```bash
+python -m pip install -r requirements-edge.txt
+python -m atlas serve            # http://127.0.0.1:8000/
+```
+
+Needs COLMAP for reconstruction (`sudo apt-get install colmap`), and ffmpeg for
+video input. Both are probed at runtime, never assumed.
+
+## Railway inspection
+
+The same capture pipeline doubles as a rolling-stock examination record: uploaded
+images of a train side become a wagon record with a component inventory, defects,
+alerts and downloadable reports. It follows the MVIS-style taxonomy published by
+L2M Rail with DFCCIL and IISc, and is deliberately explicit about what it cannot
+claim - relative units, evidence rather than condition, and an unimplemented wagon
+check digit.
+
+See [docs/ATLAS_RAILWAY_INSPECTION.md](docs/ATLAS_RAILWAY_INSPECTION.md).
+
+## Layout
+
+    atlas/      Python package - API, pipeline, vision, reconstruction, geometry, perception
+    frontend/   React + TypeScript + Three.js; build once, ship frontend/dist
+    scripts/    audit (read-only), setup, run, benchmark
+    docs/       specification, architecture, schema, coordinates, validation, plan
+    tests/      pytest suite (19 tests)
+
+## Documentation
+
+| Document | Contents |
+|---|---|
+| [Product spec](docs/ATLAS_PRODUCT_SPEC.md) | scope, non-goals, honesty rules |
+| [Architecture](docs/ATLAS_ARCHITECTURE.md) | process model, modules, failure behaviour |
+| [Pipeline](docs/ATLAS_RECONSTRUCTION_PIPELINE.md) | stages, presets, degradation |
+| [Model registry](docs/ATLAS_MODEL_REGISTRY.md) | licences, status, exclusions |
+| [Data schema](docs/ATLAS_DATA_SCHEMA.md) | files, tables, binary layout |
+| [Coordinate systems](docs/ATLAS_COORDINATE_SYSTEMS.md) | every frame and transform |
+| [Validation](docs/ATLAS_VALIDATION_PLAN.md) | what is proven, what is not |
+| [Compatibility](docs/ATLAS_COMPATIBILITY_REPORT.md) | dependency risk on ARM64 |
+| [Execution plan](docs/ATLAS_EXECUTION_PLAN.md) | phases and approval gates |
+| [Setup guide](docs/ATLAS_SETUP_GUIDE.md) | laptop and Jetson commands |
+| [Development log](docs/ATLAS_DEVELOPMENT_LOG.md) | decisions, bugs, measurements |
+
+## Status
+
+Backend, pipeline, frontend and tests are complete and validated on a development
+machine (see the validation plan). The Jetson deployment is at the audit gate: the
+hardware inventory must be run on the device before any environment change.

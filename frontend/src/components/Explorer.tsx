@@ -1,0 +1,175 @@
+import { useEffect, useMemo, useState } from "react";
+import { api, classColor, Scene } from "../lib/api";
+import Viewer3D from "./Viewer3D";
+import Map2D from "./Map2D";
+
+const LAYER_DEFS = [
+  { key: "points", label: "Reconstructed points" },
+  { key: "cameras", label: "Camera positions" },
+  { key: "objects", label: "Semantic objects" },
+  { key: "mesh", label: "Mesh surface" },
+] as const;
+
+export default function Explorer({ projectId, onBack }: { projectId: string; onBack: () => void }) {
+  const [scene, setScene] = useState<Scene | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [layers, setLayers] = useState({ points: true, cameras: true, objects: true, mesh: true });
+  const [search, setSearch] = useState("");
+
+  useEffect(() => {
+    api
+      .scene(projectId)
+      .then(setScene)
+      .catch((e) => setError(String(e.message ?? e)));
+  }, [projectId]);
+
+  const selected = useMemo(() => scene?.objects.find((o) => o.id === selectedId) ?? null, [scene, selectedId]);
+
+  const pointsUrl = api.pointsUrl(projectId);
+
+  const filteredObjects = useMemo(() => {
+    if (!scene) return [];
+    const q = search.trim().toLowerCase();
+    if (!q) return scene.objects;
+    return scene.objects.filter((o) => o.class_name.toLowerCase().includes(q));
+  }, [scene, search]);
+
+  if (error) {
+    return (
+      <div className="page">
+        <button className="btn ghost" onClick={onBack}>&larr; Back</button>
+        <div className="alert error">{error}</div>
+        <div className="panel">Run a reconstruction first: the explorer only shows verified geometry.</div>
+      </div>
+    );
+  }
+  if (!scene) return <div className="page"><div className="empty">Loading scene...</div></div>;
+
+  const frame = scene.coordinate_frame;
+
+  return (
+    <div className="explorer">
+      <aside className="side">
+        <button className="btn ghost" onClick={onBack}>&larr; Capture</button>
+        <h3>Layers</h3>
+        {LAYER_DEFS.map((l) => (
+          <label key={l.key} className="check">
+            <input
+              type="checkbox"
+              checked={(layers as any)[l.key]}
+              onChange={(e) => setLayers({ ...layers, [l.key]: e.target.checked })}
+            />
+            {l.label}
+          </label>
+        ))}
+
+        <h3>Coordinates</h3>
+        <div className="stat">
+          <span>Scale status</span>
+          <b className={"scale " + frame.scale_status}>{frame.scale_status}</b>
+        </div>
+        <div className="stat"><span>Units</span><b>{frame.units}</b></div>
+        <div className="stat"><span>Georeferenced</span><b>{String(frame.georeferenced)}</b></div>
+        <div className="hint small">{frame.up_axis_method}</div>
+
+        <h3>Reconstruction</h3>
+        <div className="stat"><span>Registered</span><b>{scene.metrics.images_registered} cams</b></div>
+        <div className="stat"><span>Scene points</span><b>{scene.points.count.toLocaleString()}</b></div>
+        <div className="stat"><span>Sparse points</span><b>{scene.metrics.sparse_points.toLocaleString()}</b></div>
+        <div className="stat">
+          <span>Reproj. error</span>
+          <b>{scene.metrics.mean_reprojection_error != null ? scene.metrics.mean_reprojection_error.toFixed(3) + " px" : "-"}</b>
+        </div>
+        <div className="stat"><span>Geometry</span><b>{scene.geometry_source}</b></div>
+        <div className="stat"><span>Scene v</span><b>{scene.version}</b></div>
+        {(scene.unregistered_images?.length ?? 0) > 0 && (
+          <div className="alert warn small">{scene.unregistered_images?.length} image(s) failed to register - listed in the run log, not silently dropped.</div>
+        )}
+      </aside>
+
+      <div className="views">
+        <div className="view-block">
+          <div className="view-head">3D spatial view</div>
+          <Viewer3D
+            scene={scene}
+            pointsUrl={pointsUrl}
+            projectId={projectId}
+            selectedId={selectedId}
+            onSelect={setSelectedId}
+            layers={layers}
+          />
+        </div>
+        <div className="view-block map">
+          <div className="view-head">Top-down 2D map</div>
+          <Map2D
+            scene={scene}
+            pointsUrl={pointsUrl}
+            selectedId={selectedId}
+            onSelect={setSelectedId}
+            showCameras={layers.cameras}
+            showObjects={layers.objects}
+          />
+        </div>
+      </div>
+
+      <aside className="side right">
+        <h3>Objects ({scene.objects.length})</h3>
+        <input className="input small" placeholder="search class" value={search} onChange={(e) => setSearch(e.target.value)} />
+        <div className="objlist">
+          {filteredObjects.length === 0 && (
+            <div className="hint small">
+              No 3D objects. Run detection after a valid reconstruction; observations without geometric support stay
+              2D-only and are not listed here.
+            </div>
+          )}
+          {filteredObjects.map((o) => (
+            <button
+              key={o.id}
+              className={"objitem" + (o.id === selectedId ? " selected" : "")}
+              onClick={() => setSelectedId(o.id)}
+            >
+              <span className="dot" style={{ background: classColor(o.class_name) }} />
+              <span className="objname">{o.class_name}</span>
+              <span className="tiny">{o.observation_count} view(s)</span>
+            </button>
+          ))}
+        </div>
+
+        {selected && (
+          <div className="inspector">
+            <h3>Inspector</h3>
+            <div className="mono tiny id">{selected.id}</div>
+            <div className="stat"><span>Class</span><b>{selected.class_name}</b></div>
+            <div className="stat"><span>Centre</span><b className="mono">{selected.centroid.map((v) => v.toFixed(4)).join(", ")}</b></div>
+            <div className="stat"><span>Detection conf.</span><b>{selected.detection_confidence?.toFixed(3) ?? "-"}</b></div>
+            <div className="stat"><span>Identity conf.</span><b>{selected.identity_confidence?.toFixed(3) ?? "-"}</b></div>
+            <h4>Source photographs</h4>
+            <ul className="obs">
+              {selected.observations.map((ob) => (
+                <li key={ob.id}>
+                  <span className="mono tiny">{ob.image_name}</span>
+                  <span className="tiny">{ob.confidence.toFixed(2)} conf · {ob.support_points} pts · {ob.status}</span>
+                </li>
+              ))}
+            </ul>
+            <h4>Relationships</h4>
+            <ul className="obs">
+              {scene.relationships
+                .filter((r) => r.subject_id === selected.id || r.object_id === selected.id)
+                .slice(0, 12)
+                .map((r, i) => (
+                  <li key={i}>
+                    <span className="tiny">{r.predicate} · {r.distance.toFixed(3)} units (rule: {r.rule})</span>
+                  </li>
+                ))}
+              {scene.relationships.filter((r) => r.subject_id === selected.id || r.object_id === selected.id).length === 0 && (
+                <li><span className="tiny">none within threshold</span></li>
+              )}
+            </ul>
+          </div>
+        )}
+      </aside>
+    </div>
+  );
+}
