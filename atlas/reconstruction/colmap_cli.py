@@ -33,6 +33,40 @@ _DENSE_WEIGHTS = {
 class ColmapProcessError(ReconstructionError):
     pass
 
+def estimate_focal_hint(image_dir: Path) -> tuple[float, float, float] | None:
+    """A defensible starting focal length from the widest image in the set.
+
+    COLMAP initialises an unknown camera with the EXIF focal length when it can
+    find one. Screenshots, phone frames stripped of EXIF and synthetic renders
+    carry none, so it falls back to a guess and then lets bundle adjustment move
+    fx and fy independently. On low-parallax captures that freedom is unconstrained
+    and the solve drifts to absurd aspect ratios (fx=12321 / fy=158 has been seen),
+    which makes undistortion emit degenerate images and PatchMatch fuse nothing.
+    Pinning the aspect ratio to 1 and giving a sane starting focal keeps the
+    problem well posed.
+    """
+    from PIL import Image
+
+    best: tuple[int, int] | None = None
+    try:
+        for path in sorted(image_dir.iterdir()):
+            if path.suffix.lower() not in {'.jpg', '.jpeg', '.png', '.webp', '.bmp'}:
+                continue
+            with Image.open(path) as handle:
+                width, height = handle.size
+            if best is None or width * height > best[0] * best[1]:
+                best = (width, height)
+            if len([p for p in image_dir.iterdir() if p.suffix.lower() in {'.jpg', '.png'}]) > 64:
+                break
+    except Exception:
+        return None
+    if best is None:
+        return None
+    width, height = best
+    # 1.2 * max(w, h) is COLMAP's own default guess: a ~44 degree horizontal FOV.
+    focal = 1.2 * max(width, height)
+    return focal, width / 2.0, height / 2.0
+
 
 class ColmapCliReconstructor:
     name = "colmap_cli"
@@ -250,7 +284,14 @@ class ColmapCliReconstructor:
                 "--database_path", str(database_path),
                 "--image_path", str(image_dir),
                 "--ImageReader.single_camera", "1" if config.single_camera else "0",
-                "--ImageReader.camera_model", "OPENCV",
+                # SIMPLE_RADIAL carries one focal length, so fx and fy cannot drift
+                # apart; the only free shape parameter left is a single k1.
+                "--ImageReader.camera_model", "SIMPLE_RADIAL",
+                *(
+                    ["--ImageReader.camera_params",
+                     f"{hint[0]:.4f},{hint[1]:.4f},{hint[2]:.4f},0.0"]
+                    if (hint := estimate_focal_hint(image_dir)) else []
+                ),
                 f"--{extraction_group}.use_gpu", use_gpu,
                 f"--{extraction_group}.max_image_size", str(config.max_image_size),
                 f"--{extraction_group}.num_threads", str(config.num_threads),
@@ -353,6 +394,11 @@ class ColmapCliReconstructor:
                         "--output_path", str(attempt_root),
                         "--Mapper.num_threads", str(config.num_threads),
                         "--Mapper.ba_global_function_tolerance", "1e-6",
+                        # Keep the principal point at the image centre and hold the
+                        # distortion at zero: both are unobservable on a short
+                        # baseline and drift badly when left free.
+                        "--Mapper.ba_refine_principal_point", "0",
+                        "--Mapper.ba_refine_extra_params", "0",
                     ],
                     "sparse_sfm", on_progress, cancel,
                     base, mapper_span / attempts,

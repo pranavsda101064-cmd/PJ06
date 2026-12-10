@@ -9,12 +9,33 @@ function w2t(v: number[]): THREE.Vector3 {
   return new THREE.Vector3(v[0], v[2], -v[1]);
 }
 
-type Layers = { points: boolean; cameras: boolean; objects: boolean; mesh: boolean; mono: boolean };
+type Layers = {
+  points: boolean;
+  cameras: boolean;
+  objects: boolean;
+  mesh: boolean;
+  mono: boolean;
+  mapanything: boolean;
+  ptv3: boolean;
+};
+
+// Marks PTv3-labelled points in muted, obviously-not-real colours: the palette
+// only has to separate classes, not to look like a detection.
+// Ordered to match the ScanNet class list the worker reports, so "wall" is the
+// first entry and "other" the last. Muted on purpose: a class fill has to read
+// as a hint, not as a confident detection.
+const LABEL_COLOURS = [
+  0x8d97a5, 0xc7a97a, 0xb4bb86, 0xa88fa8, 0x6f8fa6, 0x9f9fc8, 0xc2b8a3, 0x9fb4a2,
+  0x7fa8c0, 0x7f8ea8, 0xd0b3a0, 0xa9c1c9, 0xc9a7a7, 0xbcc4a8, 0x9aa89c, 0xd6c3a1,
+  0x8fa3a5, 0xb0a6b8, 0x9db0b8, 0x9a9a94,
+];
 
 export default function Viewer3D({
   scene,
   pointsUrl,
   monoDepthUrl,
+  mapanythingUrl,
+  ptv3LabelsUrl,
   projectId,
   selectedId,
   onSelect,
@@ -23,6 +44,8 @@ export default function Viewer3D({
   scene: Scene;
   pointsUrl: string;
   monoDepthUrl: string;
+  mapanythingUrl: string;
+  ptv3LabelsUrl: string;
   projectId: string;
   selectedId: string | null;
   onSelect: (id: string | null) => void;
@@ -32,6 +55,10 @@ export default function Viewer3D({
   const stateRef = useRef<any>({});
   const onSelectRef = useRef(onSelect);
   onSelectRef.current = onSelect;
+  // Layer loads finish after several seconds, so they have to read the state as
+  // it is now, not as it was when the effect started.
+  const layersRef = useRef(layers);
+  layersRef.current = layers;
 
   // ---- one-time engine setup
   useEffect(() => {
@@ -65,7 +92,9 @@ export default function Viewer3D({
     const objectGroup = new THREE.Group();
     const meshGroup = new THREE.Group();
     const monoGroup = new THREE.Group();
-    sceneObj.add(pointsGroup, cameraGroup, objectGroup, meshGroup, monoGroup);
+    const mapAnythingGroup = new THREE.Group();
+    const semanticGroup = new THREE.Group();
+    sceneObj.add(pointsGroup, cameraGroup, objectGroup, meshGroup, monoGroup, mapAnythingGroup, semanticGroup);
 
     const animate = () => {
       stateRef.current.raf = requestAnimationFrame(animate);
@@ -97,7 +126,7 @@ export default function Viewer3D({
     };
     renderer.domElement.addEventListener("pointerdown", onPointerDown);
 
-    stateRef.current = { ...stateRef.current, renderer, sceneObj, camera, controls, grid, pointsGroup, cameraGroup, objectGroup, meshGroup, monoGroup, ro };
+    stateRef.current = { ...stateRef.current, renderer, sceneObj, camera, controls, grid, pointsGroup, cameraGroup, objectGroup, meshGroup, monoGroup, mapAnythingGroup, semanticGroup, ro };
 
     return () => {
       cancelAnimationFrame(stateRef.current.raf);
@@ -125,16 +154,18 @@ export default function Viewer3D({
     clearGroup(st.pointsGroup);
     clearGroup(st.meshGroup);
     clearGroup(st.monoGroup);
+    clearGroup(st.mapAnythingGroup);
+    clearGroup(st.semanticGroup);
 
-    const loadPoints = (url: string, group: THREE.Group, hypothesis: boolean) => {
-      const diag = scene.points.diagonal || 1;
+    type Loaded = { pos: Float32Array; col: Float32Array; count: number };
+
+    const fetchCloud = (url: string) =>
       fetch(url)
         .then((r) => {
           if (!r.ok) throw new Error("no layer");
           return r.arrayBuffer();
         })
-        .then((buf) => {
-          if (cancelled) return;
+        .then((buf): Loaded => {
           const stride = 15;
           const count = Math.floor(buf.byteLength / stride);
           const pos = new Float32Array(count * 3);
@@ -158,24 +189,89 @@ export default function Viewer3D({
             pos[i * 3 + 1] = z;
             pos[i * 3 + 2] = -y;
           }
-          const geo = new THREE.BufferGeometry();
-          geo.setAttribute("position", new THREE.BufferAttribute(pos, 3));
-          geo.setAttribute("color", new THREE.BufferAttribute(col, 3));
-          // Density decides the point size: a sparse cloud needs bigger dots to read
-          // as a surface, while a dense one should stay fine instead of clumping.
-          const perPoint = diag / Math.cbrt(Math.max(count, 1));
-          const mat = new THREE.PointsMaterial({
-            size: Math.max(diag / 2200, Math.min(diag / 260, perPoint * 1.6)),
-            vertexColors: true,
-            sizeAttenuation: true,
-            transparent: hypothesis,
-            opacity: hypothesis ? 0.45 : 1,
-          });
-          group.add(new THREE.Points(geo, mat));
-          group.visible = hypothesis ? layers.mono : layers.points;
+          return { pos, col, count };
+        });
+
+    const makePoints = (cloud: Loaded, hypothesis: boolean) => {
+      const geo = new THREE.BufferGeometry();
+      geo.setAttribute("position", new THREE.BufferAttribute(cloud.pos, 3));
+      geo.setAttribute("color", new THREE.BufferAttribute(cloud.col, 3));
+      // Density decides the point size: a sparse cloud needs bigger dots to read
+      // as a surface, while a dense one should stay fine instead of clumping.
+      const perPoint = diag / Math.cbrt(Math.max(cloud.count, 1));
+      const mat = new THREE.PointsMaterial({
+        size: Math.max(diag / 2200, Math.min(diag / 260, perPoint * 1.6)),
+        vertexColors: true,
+        sizeAttenuation: true,
+        transparent: hypothesis,
+        opacity: hypothesis ? 0.45 : 1,
+      });
+      return new THREE.Points(geo, mat);
+    };
+
+    const loadPoints = (url: string, group: THREE.Group, hypothesis: boolean) => {
+      fetchCloud(url)
+        .then((cloud) => {
+          if (cancelled) return;
+          group.add(makePoints(cloud, hypothesis));
+          group.visible = hypothesis ? layersRef.current.mono : layersRef.current.points;
         })
         .catch(() => undefined);
     };
+    const diag = scene.points.diagonal || 1;
+
+    // MapAnything: its own prediction of the same scene, aligned onto the solved
+    // camera track. Tinted and semi-transparent; only shown on request.
+    if (scene.mapanything?.status === "ok" && mapanythingUrl) {
+      fetchCloud(mapanythingUrl)
+        .then((cloud) => {
+          if (cancelled) return;
+          const col = cloud.col.slice();
+          for (let i = 0; i < cloud.count; i++) {
+            col[i * 3] = col[i * 3] * 0.5 + 0.35 * 0.5;
+            col[i * 3 + 1] = col[i * 3 + 1] * 0.5 + 0.44 * 0.5;
+            col[i * 3 + 2] = col[i * 3 + 2] * 0.5 + 0.58 * 0.5;
+          }
+          st.mapAnythingGroup.add(makePoints({ ...cloud, col }, true));
+          st.mapAnythingGroup.visible = layersRef.current.mapanything;
+        })
+        .catch(() => undefined);
+    }
+
+    // PTv3 labels recolour the proven cloud by class; geometry is untouched.
+    if (scene.ptv3?.status === "ok" && ptv3LabelsUrl) {
+      Promise.all([fetchCloud(pointsUrl), fetch(ptv3LabelsUrl)])
+        .then(async ([cloud, response]) => {
+          if (!response.ok) throw new Error("no layer");
+          const buf = await response.arrayBuffer();
+          if (cancelled) return;
+          const entries = Math.floor(buf.byteLength / 10);
+          const coloured = new THREE.Color();
+          const neutral = new THREE.Color(0x8f948e);
+          const view = new DataView(buf);
+          // A per-point colour attribute cannot carry opacity, so the look is
+          // mixed in the colour itself: unlabelled points fade towards the page
+          // background and only the labelled class keeps its own hue.
+          const painted = cloud.col.slice();
+          for (let i = 0; i < cloud.count; i++) {
+            painted[i * 3] = neutral.r;
+            painted[i * 3 + 1] = neutral.g;
+            painted[i * 3 + 2] = neutral.b;
+          }
+          for (let i = 0; i < entries; i++) {
+            const index = Number(view.getBigInt64(i * 10, true));
+            if (index < 0 || index >= cloud.count) continue;
+            const label = view.getInt16(i * 10 + 8, true);
+            coloured.setHex(LABEL_COLOURS[label] ?? LABEL_COLOURS[LABEL_COLOURS.length - 1]);
+            painted[index * 3] = coloured.r;
+            painted[index * 3 + 1] = coloured.g;
+            painted[index * 3 + 2] = coloured.b;
+          }
+          st.semanticGroup.add(makePoints({ ...cloud, col: painted }, false));
+          st.semanticGroup.visible = layersRef.current.ptv3;
+        })
+        .catch(() => undefined);
+    }
 
     loadPoints(pointsUrl, st.pointsGroup, false);
     if (scene.mono_depth?.status === "ok" && monoDepthUrl) {
@@ -206,7 +302,7 @@ export default function Viewer3D({
     return () => {
       cancelled = true;
     };
-  }, [pointsUrl, monoDepthUrl, projectId, scene]);
+  }, [pointsUrl, monoDepthUrl, mapanythingUrl, ptv3LabelsUrl, projectId, scene]);
 
   // ---- cameras, objects, framing
   useEffect(() => {
@@ -316,11 +412,14 @@ export default function Viewer3D({
   useEffect(() => {
     const st = stateRef.current;
     if (!st.pointsGroup) return;
+    // The PTv3 layer recolours the same points, so showing both would double-draw.
     st.pointsGroup.visible = layers.points;
     st.cameraGroup.visible = layers.cameras;
     st.objectGroup.visible = layers.objects;
     st.meshGroup.visible = layers.mesh;
     st.monoGroup.visible = layers.mono;
+    if (st.mapAnythingGroup) st.mapAnythingGroup.visible = layers.mapanything;
+    if (st.semanticGroup) st.semanticGroup.visible = layers.ptv3;
   }, [layers]);
 
   useEffect(() => {

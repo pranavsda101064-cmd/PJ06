@@ -21,8 +21,10 @@ import numpy as np
 from . import db, storage
 from .config import get_settings
 from .geometry import densify
+from .geometry import mapanything
 from .geometry import mono_depth
 from .geometry import pointcloud as pc
+from .geometry import ptv3
 from .geometry.plyio import read_ply, write_ply
 from .geometry.scene import build_manifest
 from .jobs.runner import JobContext, job_runner
@@ -355,6 +357,108 @@ def run_reconstruction_job(ctx: JobContext, project_id: str, run_id: str, config
                      f"({mono.manifest().get('fitted_views', 0)} fitted views); "
                      f"scale relative, fitted to sfm; not georeferenced")
 
+    # Layers are opt-in per run and still gated by their own environment switch,
+    # so a run that asks for them on a machine without the model reports that
+    # honestly instead of silently producing nothing.
+    if getattr(config, "mapanything", "off") == "auto":
+        config.mapanything = "on" if get_settings().allow_mapanything else "off"
+    if getattr(config, "ptv3", "off") == "auto":
+        config.ptv3 = "on" if get_settings().allow_ptv3 else "off"
+
+    # ---- MapAnything metric layer (independent prediction, never merged)
+    mapanything_rel = None
+    mapanything_layer = mapanything.MapAnythingResult("disabled", "mapanything='off'")
+    if getattr(config, "mapanything", "off") != "off":
+        settings_ma = get_settings()
+        if not settings_ma.allow_mapanything:
+            mapanything_layer = mapanything.MapAnythingResult(
+                "disabled", "ATLAS_MAPANYTHING is not enabled"
+            )
+        else:
+            ctx.progress("mapanything", 0.93, "running MapAnything metric layer")
+            mapanything_layer = mapanything.run_mapanything(
+                model,
+                result.get("images_dir") or image_dir,
+                mapanything.MapAnythingConfig(
+                    max_views=int(config.mapanything_max_views),
+                    max_points=int(config.mapanything_max_points),
+                ),
+                settings=settings_ma,
+                on_progress=lambda stage, frac, message: ctx.progress(
+                    stage, 0.93 + 0.02 * frac, message
+                ),
+            )
+            if mapanything_layer.status == "ok" and len(mapanything_layer.points):
+                ma_ply = scene / "mapanything.ply"
+                write_ply(ma_ply, mapanything_layer.points, mapanything_layer.colours)
+                mapanything_rel = storage.rel_to_data_root(ma_ply)
+                ma_blob, ma_count = pc.pack_for_browser(
+                    mapanything_layer.points, mapanything_layer.colours,
+                    get_settings().max_frontend_points,
+                )
+                (scene / "mapanything.bin").write_bytes(ma_blob)
+                mapanything_layer.report["frontend_points"] = ma_count
+                with db.session(_db()) as conn:
+                    db.insert(conn, "point_cloud_assets", {
+                        "id": db.new_id(), "run_id": run_id, "kind": "mapanything_metric",
+                        "path": mapanything_rel, "checksum": storage.sha256_file(ma_ply),
+                        "point_count": int(len(mapanything_layer.points)), "format": "ply",
+                        "created_at": db.utcnow(),
+                    })
+            _run_log(run_id, "mapanything",
+                     f"metric layer {mapanything_layer.status}: "
+                     f"{len(mapanything_layer.points)} points"
+                     + (f" ({mapanything_layer.reason})" if mapanything_layer.reason else ""))
+
+    # ---- PTv3 semantic labels (advisory, research-only, never ground truth)
+    ptv3_rel = None
+    ptv3_labels_rel = None
+    ptv3_layer = ptv3.Ptv3Result("disabled", "ptv3='off'")
+    if getattr(config, "ptv3", "off") != "off":
+        settings_ptv3 = get_settings()
+        if not settings_ptv3.allow_ptv3:
+            ptv3_layer = ptv3.Ptv3Result("disabled", "ATLAS_PTV3 is not enabled")
+        else:
+            ctx.progress("semantics", 0.96, "labelling the cloud with Point Transformer V3")
+            ptv3_layer = ptv3.run_ptv3(
+                filtered_ply,
+                ptv3.Ptv3Config(max_points=int(config.ptv3_max_points)),
+                settings=settings_ptv3,
+                on_progress=lambda stage, frac, message: ctx.progress(
+                    stage, 0.96 + 0.02 * frac, message
+                ),
+            )
+            if ptv3_layer.status == "ok" and len(ptv3_layer.labels):
+                # Index-addressed labels: the worker may subsample, so store the
+                # exact row indices it labelled rather than assuming an order.
+                labels_file = scene / "ptv3_labels.bin"
+                labels_file.write_bytes(
+                    ptv3_layer.indices.astype(np.int64).tobytes()
+                    + ptv3_layer.labels.astype(np.int16).tobytes()
+                )
+                ptv3_labels_rel = storage.rel_to_data_root(labels_file)
+                labelled_ply = scene / "ptv3_semantics.ply"
+                mapped = np.zeros((len(filt_pts),), dtype=np.int16)
+                keep = ptv3_layer.indices < len(filt_pts)
+                mapped[ptv3_layer.indices[keep]] = ptv3_layer.labels[keep]
+                write_ply(
+                    labelled_ply, filt_pts, filt_cols, labels=mapped,
+                    label_names=ptv3.SCANNET_CLASSES,
+                )
+                ptv3_rel = storage.rel_to_data_root(labelled_ply)
+                with db.session(_db()) as conn:
+                    db.insert(conn, "point_cloud_assets", {
+                        "id": db.new_id(), "run_id": run_id, "kind": "ptv3_semantics",
+                        "path": ptv3_rel, "checksum": storage.sha256_file(labelled_ply),
+                        "point_count": int(len(ptv3_layer.labels)), "format": "ply",
+                        "created_at": db.utcnow(),
+                    })
+            _run_log(run_id, "ptv3",
+                     f"semantic layer {ptv3_layer.status}: "
+                     f"{len(ptv3_layer.labels)} points labelled"
+                     + (f" ({ptv3_layer.reason})" if ptv3_layer.reason else "")
+                     + " | ScanNet weights, research-only, domain shift")
+
     mesh_rel = None
     mesh_ply = result.get("mesh_ply")
     if mesh_ply and Path(mesh_ply).exists():
@@ -408,6 +512,24 @@ def run_reconstruction_job(ctx: JobContext, project_id: str, run_id: str, config
                     "points; fills only regions the proven cloud did not observe. "
                     "Never merged into the reconstruction and never georeferenced."
                 ),
+            },
+            "mapanything": {
+                **mapanything_layer.manifest(),
+                "points_ply": mapanything_rel,
+                "points_binary": "scene/mapanything.bin" if mapanything_rel else None,
+                "layer": "independent_prediction",
+                "note": (
+                    "MapAnything (Apache-2.0) predicts dense metric geometry from the "
+                    "solved camera poses. It is shown as its own layer, is never merged "
+                    "into the COLMAP cloud and is never treated as measured."
+                ),
+            },
+            "ptv3": {
+                **ptv3_layer.manifest(),
+                "points_ply": ptv3_rel,
+                "labels_binary": ptv3_labels_rel,
+                "label_layout": "int64 point index + int16 class id, 10 bytes per point",
+                "layer": "advisory_semantics",
             },
             "mesh_ply": mesh_rel,
             # COLMAP sees staged file names; compare in that namespace, then map

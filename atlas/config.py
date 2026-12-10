@@ -12,6 +12,12 @@ ATLAS_MODELS_DIR     Where local model checkpoints live (default: <data>/models)
 ATLAS_DEPTH_MODEL    Local path to a Depth Anything V2 checkpoint directory.
 ATLAS_ALLOW_GPU      "1" to let COLMAP use CUDA when it was built with it.
 ATLAS_MONO_DEPTH     "1" to allow the optional monocular-depth hypothesis layer.
+ATLAS_MAPANYTHING    "1" to allow the optional MapAnything metric layer.
+ATLAS_MAPANYTHING_PY Python for the isolated MapAnything env (default: .venvs/mapanything).
+ATLAS_MAPANYTHING_MODEL  Local MapAnything snapshot directory.
+ATLAS_PTV3           "1" to allow the Point Transformer V3 semantic layer.
+ATLAS_PTV3_PY        Python for the isolated PTv3 env (default: .venvs/ptv3).
+ATLAS_PTV3_WEIGHTS   Local PTv3 ScanNet checkpoint.
 ATLAS_HOST/PORT      Bind address for the API server.
 """
 from __future__ import annotations
@@ -40,6 +46,12 @@ class Settings:
     depth_model: str
     allow_gpu: bool
     allow_mono_depth: bool
+    allow_mapanything: bool
+    mapanything_python: str
+    mapanything_model: str
+    allow_ptv3: bool
+    ptv3_python: str
+    ptv3_weights: str
     host: str
     port: int
     max_upload_mb: int
@@ -64,6 +76,27 @@ def get_settings() -> Settings:
     depth_model = os.environ.get(
         "ATLAS_DEPTH_MODEL", str(models_dir / "depth-anything-v2-small")
     )
+    default_venv = REPO_ROOT / ".venvs" / "mapanything"
+    venv_python = os.environ.get("ATLAS_MAPANYTHING_PY") or str(
+        default_venv / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+    )
+    mapanything_model = os.environ.get(
+        "ATLAS_MAPANYTHING_MODEL", str(models_dir / "map-anything-apache")
+    )
+    ptv3_venv = REPO_ROOT / ".venvs" / "ptv3"
+    ptv3_python = os.environ.get("ATLAS_PTV3_PY") or str(
+        ptv3_venv / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+    )
+    ptv3_weights = os.environ.get(
+        "ATLAS_PTV3_WEIGHTS",
+        str(
+            models_dir
+            / "ptv3-scannet"
+            / "scannet-semseg-pt-v3m1-0-base"
+            / "model"
+            / "model_best.pth"
+        ),
+    )
     return Settings(
         data_root=data_root,
         colmap_binary=os.environ.get("ATLAS_COLMAP", "colmap"),
@@ -72,6 +105,12 @@ def get_settings() -> Settings:
         depth_model=depth_model,
         allow_gpu=_bool("ATLAS_ALLOW_GPU", False),
         allow_mono_depth=_bool("ATLAS_MONO_DEPTH", False),
+        allow_mapanything=_bool("ATLAS_MAPANYTHING", False),
+        mapanything_python=venv_python,
+        mapanything_model=mapanything_model,
+        allow_ptv3=_bool("ATLAS_PTV3", False),
+        ptv3_python=ptv3_python,
+        ptv3_weights=ptv3_weights,
         host=os.environ.get("ATLAS_HOST", "127.0.0.1"),
         port=int(os.environ.get("ATLAS_PORT", "8000")),
         max_upload_mb=int(os.environ.get("ATLAS_MAX_UPLOAD_MB", "512")),

@@ -413,6 +413,46 @@ def scene_points_ply(project_id: str) -> FileResponse:
     return FileResponse(path, media_type="application/octet-stream")
 
 
+@app.get("/api/projects/{project_id}/scene/mapanything.bin")
+def scene_mapanything(project_id: str) -> FileResponse:
+    manifest, run_id = _latest_scene(project_id)
+    layer = manifest.get("mapanything") or {}
+    path = storage.run_dir(project_id, run_id) / "scene" / "mapanything.bin"
+    if layer.get("status") != "ok" or not path.exists():
+        raise HTTPException(404, "no MapAnything metric layer for this reconstruction")
+    return FileResponse(path, media_type="application/octet-stream")
+
+
+@app.get("/api/projects/{project_id}/scene/mapanything.ply")
+def scene_mapanything_ply(project_id: str) -> FileResponse:
+    manifest, run_id = _latest_scene(project_id)
+    layer = manifest.get("mapanything") or {}
+    path = storage.run_dir(project_id, run_id) / "scene" / "mapanything.ply"
+    if layer.get("status") != "ok" or not path.exists():
+        raise HTTPException(404, "no MapAnything metric layer for this reconstruction")
+    return FileResponse(path, media_type="application/octet-stream")
+
+
+@app.get("/api/projects/{project_id}/scene/ptv3_labels.bin")
+def scene_ptv3_labels(project_id: str) -> FileResponse:
+    manifest, run_id = _latest_scene(project_id)
+    layer = manifest.get("ptv3") or {}
+    path = storage.run_dir(project_id, run_id) / "scene" / "ptv3_labels.bin"
+    if layer.get("status") != "ok" or not path.exists():
+        raise HTTPException(404, "no PTv3 semantic layer for this reconstruction")
+    return FileResponse(path, media_type="application/octet-stream")
+
+
+@app.get("/api/projects/{project_id}/scene/ptv3_semantics.ply")
+def scene_ptv3_ply(project_id: str) -> FileResponse:
+    manifest, run_id = _latest_scene(project_id)
+    layer = manifest.get("ptv3") or {}
+    path = storage.run_dir(project_id, run_id) / "scene" / "ptv3_semantics.ply"
+    if layer.get("status") != "ok" or not path.exists():
+        raise HTTPException(404, "no PTv3 semantic layer for this reconstruction")
+    return FileResponse(path, media_type="application/octet-stream")
+
+
 @app.get("/api/projects/{project_id}/scene/mono_depth.bin")
 def scene_mono_depth(project_id: str) -> FileResponse:
     manifest, run_id = _latest_scene(project_id)
@@ -435,8 +475,15 @@ DEFAULT_REGISTRY = [
     ("grounding_dino_tiny", "detection", "https://github.com/IDEA-Research/GroundingDINO",
      "IDEA-Research/grounding-dino-tiny", "Apache-2.0 (verify checkpoint card before use)",
      "experimental", "not installed", "Open-vocabulary boxes. Never auto-downloaded."),
-    ("sam2", "segmentation", "https://github.com/facebookresearch/sam2", "sam2.1_hiera_t (operator supplied)",
-     "Apache-2.0 (verify checkpoint)", "experimental", "not installed", "Box-prompted masks. Never auto-downloaded."),
+    ("sam2", "segmentation", "https://github.com/facebookresearch/sam2", "facebook/sam2.1-hiera-tiny",
+     "Apache-2.0", "approved", "optional",
+     "Box-prompted masks. Loaded from a local snapshot only; never auto-downloaded."),
+    ("mapanything", "geometry", "https://github.com/facebookresearch/map-anything",
+     "facebook/map-anything-apache", "Apache-2.0", "approved", "optional",
+     "Feed-forward metric geometry shown as its own layer. Runs in an isolated venv and is never merged into the COLMAP cloud."),
+    ("ptv3", "semantics", "https://github.com/Pointcept/Pointcept",
+     "scannet-semseg-pt-v3m1-0-base", "CC-BY-NC-4.0", "experimental", "optional (research-only)",
+     "Point Transformer V3 semantic labels (ScanNet-20). Research-only licence: disabled by default and never merged."),
     ("depth_anything_v2_small", "depth cue", "https://github.com/DepthAnything/Depth-Anything-V2",
      "depth-anything-v2-small", "Apache-2.0 (Small only; Base/Large/Giant are CC-BY-NC-4.0)",
      "approved", "optional (not installed)",

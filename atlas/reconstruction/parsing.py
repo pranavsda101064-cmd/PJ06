@@ -65,6 +65,13 @@ class Camera:
     def cy(self) -> float:
         return self.params[2] if self.model in _SIMPLE_MODELS else self.params[3]
 
+    def matrix(self) -> np.ndarray:
+        """3x3 pinhole intrinsics; distortion is dropped, as callers re-render."""
+        return np.array(
+            [[self.fx, 0.0, self.cx], [0.0, self.fy, self.cy], [0.0, 0.0, 1.0]],
+            dtype=np.float64,
+        )
+
     def as_dict(self) -> dict[str, Any]:
         return {
             "camera_id": self.camera_id,

@@ -133,6 +133,35 @@ export type Scene = {
     points_ply?: string | null;
     note?: string;
   } | null;
+  mapanything?: {
+    status: string;
+    reason?: string;
+    role?: string;
+    georeferenced?: boolean;
+    scale_status?: string;
+    points?: number;
+    points_binary?: string | null;
+    points_ply?: string | null;
+    alignment?: {
+      status?: string;
+      scale?: number;
+      rms_residual?: number;
+      rms_relative?: number;
+      note?: string;
+    };
+    note?: string;
+  } | null;
+  ptv3?: {
+    status: string;
+    reason?: string;
+    research_only?: boolean;
+    domain_shift?: boolean;
+    domain?: string;
+    points_labelled?: number;
+    labels_binary?: string | null;
+    points_ply?: string | null;
+    note?: string;
+  } | null;
   unregistered_images?: string[];
   mesh_ply?: string | null;
   perception?: Record<string, unknown>;
@@ -270,6 +299,8 @@ export const api = {
   scene: (projectId: string) => req<Scene>("/api/projects/" + projectId + "/scene"),
   pointsUrl: (projectId: string) => "/api/projects/" + projectId + "/scene/points.bin",
   monoDepthUrl: (projectId: string) => "/api/projects/" + projectId + "/scene/mono_depth.bin",
+  mapanythingUrl: (projectId: string) => "/api/projects/" + projectId + "/scene/mapanything.bin",
+  ptv3LabelsUrl: (projectId: string) => "/api/projects/" + projectId + "/scene/ptv3_labels.bin",
   meshUrl: (projectId: string) => "/api/projects/" + projectId + "/scene/mesh.ply",
   models: () => req<any[]>("/api/models"),
   run: (id: string) => req<any>("/api/runs/" + id),

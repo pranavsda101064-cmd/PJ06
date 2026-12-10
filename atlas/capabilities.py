@@ -57,11 +57,15 @@ def get_capabilities() -> dict[str, Any]:
         except Exception as exc:  # pragma: no cover - import guard
             torch_info = {"present": False, "error": f"{type(exc).__name__}: {exc}"}
 
+    from .geometry.mapanything import mapanything_available
+    from .geometry.ptv3 import ptv3_available
     from .geometry.mono_depth import depth_available
     from .reconstruction.lightglue_backend import lightglue_available
 
     lg_ok, lg_reason = lightglue_available()
     depth_ok, depth_reason = depth_available(None, settings)
+    ma_ok, ma_reason = mapanything_available(settings)
+    ptv3_ok, ptv3_reason = ptv3_available(settings)
 
     return {
         "colmap": {
@@ -86,6 +90,21 @@ def get_capabilities() -> dict[str, Any]:
             "reason": depth_reason,
             "model": str(settings.depth_model),
             "allowed": settings.allow_mono_depth,
+        },
+        "mapanything": {
+            "available": ma_ok,
+            "reason": ma_reason,
+            "model": str(settings.mapanything_model),
+            "python": str(settings.mapanything_python),
+            "allowed": settings.allow_mapanything,
+        },
+        "ptv3": {
+            "available": ptv3_ok,
+            "reason": ptv3_reason,
+            "weights": str(settings.ptv3_weights),
+            "python": str(settings.ptv3_python),
+            "allowed": settings.allow_ptv3,
+            "research_only": True,
         },
         "node": {"path": shutil.which("node")},
         "data_root": str(settings.data_root),

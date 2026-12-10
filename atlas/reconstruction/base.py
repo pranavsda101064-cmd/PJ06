@@ -46,6 +46,13 @@ class ReconstructionConfig:
     mono_depth: str = "off"            # off | auto | on
     mono_depth_max_views: int = 6
     mono_depth_points_per_view: int = 20000
+    # MapAnything is a separate prediction layer, off unless asked for.
+    mapanything: str = "off"           # off | auto | on
+    mapanything_max_views: int = 8
+    mapanything_max_points: int = 400000
+    # PTv3 semantic labels: advisory only, research-only licence, off by default.
+    ptv3: str = "off"                  # off | auto | on
+    ptv3_max_points: int = 200000
     # How many times to run incremental mapping before keeping the widest model.
     # Mapping is not deterministic, so extra attempts rescue captures that would
     # otherwise register only a handful of cameras. Preview trades that for speed.

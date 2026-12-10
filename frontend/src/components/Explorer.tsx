@@ -9,13 +9,23 @@ const LAYER_DEFS = [
   { key: "objects", label: "Semantic objects" },
   { key: "mesh", label: "Mesh surface" },
   { key: "mono", label: "Mono-depth hypothesis (unverified)" },
+  { key: "mapanything", label: "MapAnything prediction (unverified)" },
+  { key: "ptv3", label: "PTv3 labels (research-only)" },
 ] as const;
 
 export default function Explorer({ projectId, onBack }: { projectId: string; onBack: () => void }) {
   const [scene, setScene] = useState<Scene | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [selectedId, setSelectedId] = useState<string | null>(null);
-  const [layers, setLayers] = useState({ points: true, cameras: true, objects: true, mesh: true, mono: false });
+  const [layers, setLayers] = useState({
+    points: true,
+    cameras: true,
+    objects: true,
+    mesh: true,
+    mono: false,
+    mapanything: false,
+    ptv3: false,
+  });
   const [search, setSearch] = useState("");
 
   useEffect(() => {
@@ -29,6 +39,8 @@ export default function Explorer({ projectId, onBack }: { projectId: string; onB
 
   const pointsUrl = api.pointsUrl(projectId);
   const monoDepthUrl = api.monoDepthUrl(projectId);
+  const mapanythingUrl = api.mapanythingUrl(projectId);
+  const ptv3LabelsUrl = api.ptv3LabelsUrl(projectId);
 
   const filteredObjects = useMemo(() => {
     if (!scene) return [];
@@ -113,6 +125,32 @@ export default function Explorer({ projectId, onBack }: { projectId: string; onB
             {String(scene.mono_depth.georeferenced ?? false)}. Never merged into the reconstruction.
           </div>
         )}
+        {scene.mapanything && scene.mapanything.status !== "disabled" && (
+          <div className={"hint small " + (scene.mapanything.status === "ok" ? "" : "muted")}>
+            <b>MapAnything:</b> 
+            {scene.mapanything.status === "ok"
+              ? (scene.mapanything.points?.toLocaleString() ?? 0) +
+                " predicted points" +
+                (scene.mapanything.alignment?.rms_relative != null
+                  ? ", camera fit error " +
+                    (100 * scene.mapanything.alignment.rms_relative).toFixed(2) +
+                    " % of the camera span."
+                  : ".")
+              : scene.mapanything.reason || scene.mapanything.status}
+            {" "}Scale is {scene.mapanything.scale_status ?? "unverified"}; georeferenced:{" "}
+            {String(scene.mapanything.georeferenced ?? false)}. A prediction, not a measurement.
+          </div>
+        )}
+        {scene.ptv3 && scene.ptv3.status !== "disabled" && (
+          <div className={"hint small " + (scene.ptv3.status === "ok" ? "" : "muted")}>
+            <b>PTv3 labels:</b> 
+            {scene.ptv3.status === "ok"
+              ? (scene.ptv3.points_labelled?.toLocaleString() ?? 0) +
+                " points labelled with " + (scene.ptv3.domain ?? "ScanNet") + "."
+              : scene.ptv3.reason || scene.ptv3.status}
+            {" "}Trained on indoor rooms, so treat every label as a guess; research-only licence.
+          </div>
+        )}
         {(scene.unregistered_images?.length ?? 0) > 0 && (
           <div className="alert warn small">{scene.unregistered_images?.length} image(s) failed to register - listed in the run log, not silently dropped.</div>
         )}
@@ -125,6 +163,8 @@ export default function Explorer({ projectId, onBack }: { projectId: string; onB
             scene={scene}
             pointsUrl={pointsUrl}
             monoDepthUrl={monoDepthUrl}
+            mapanythingUrl={mapanythingUrl}
+            ptv3LabelsUrl={ptv3LabelsUrl}
             projectId={projectId}
             selectedId={selectedId}
             onSelect={setSelectedId}

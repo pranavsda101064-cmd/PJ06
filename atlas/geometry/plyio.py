@@ -23,6 +23,8 @@ class PlyCloud:
     points: np.ndarray
     colors: np.ndarray | None = None
     normals: np.ndarray | None = None
+    labels: np.ndarray | None = None
+    label_names: list[str] | None = None
 
     @property
     def count(self) -> int:
@@ -30,20 +32,30 @@ class PlyCloud:
 
 
 def write_ply(path: Path, points: np.ndarray, colors: np.ndarray | None = None,
-              normals: np.ndarray | None = None) -> Path:
+              normals: np.ndarray | None = None, labels: np.ndarray | None = None,
+              label_names: list[str] | None = None) -> Path:
     """Write a binary little-endian PLY point cloud."""
     points = np.asarray(points, dtype=np.float32)
     if points.ndim != 2 or points.shape[1] != 3:
         raise ValueError("points must be an (N,3) array")
     has_color = colors is not None and len(colors) == len(points)
     has_normals = normals is not None and len(normals) == len(points)
+    has_labels = labels is not None and len(labels) == len(points)
 
-    header = ["ply", "format binary_little_endian 1.0", f"element vertex {len(points)}"]
+    header = ["ply", "format binary_little_endian 1.0"]
+    if has_labels and label_names:
+        # Class ids only mean something next to their names, so the mapping
+        # travels with the file rather than living only in the manifest.
+        for index, name in enumerate(label_names):
+            header.append(f"comment atlas_label_{index}={name.replace(chr(32), chr(95))}")
+    header.append(f"element vertex {len(points)}")
     header += ["property float x", "property float y", "property float z"]
     if has_normals:
         header += ["property float nx", "property float ny", "property float nz"]
     if has_color:
         header += ["property uchar red", "property uchar green", "property uchar blue"]
+    if has_labels:
+        header += ["property short atlas_label"]
     header.append("end_header")
 
     fields: list[tuple[str, str]] = [("x", "f4"), ("y", "f4"), ("z", "f4")]
@@ -56,6 +68,9 @@ def write_ply(path: Path, points: np.ndarray, colors: np.ndarray | None = None,
         col = np.asarray(colors, dtype=np.uint8)
         fields += [("red", "u1"), ("green", "u1"), ("blue", "u1")]
         arrays += [col[:, 0], col[:, 1], col[:, 2]]
+    if has_labels:
+        fields.append(("atlas_label", "i2"))
+        arrays.append(np.asarray(labels, dtype=np.int16))
 
     structured = np.empty(len(points), dtype=np.dtype(fields))
     for name, arr in zip([f[0] for f in fields], arrays):
@@ -85,9 +100,15 @@ def read_ply(path: Path) -> PlyCloud:
         vertex_count = 0
         vertex_props: list[tuple[str, str]] = []
         in_vertex = False
+        label_names: dict[int, str] = {}
         for line in header:
             parts = line.split()
             if not parts:
+                continue
+            if parts[0] == "comment" and len(parts) >= 2 and parts[1].startswith("atlas_label_"):
+                key, _, name = parts[1][len("atlas_label_"):].partition("=")
+                if key.isdigit() and name:
+                    label_names[int(key)] = name
                 continue
             if parts[0] == "format":
                 fmt = parts[1]
@@ -119,7 +140,12 @@ def read_ply(path: Path) -> PlyCloud:
     normals = None
     if all(k in columns for k in ("nx", "ny", "nz")):
         normals = np.stack([columns["nx"], columns["ny"], columns["nz"]], axis=1).astype(np.float32)
-    return PlyCloud(points=points, colors=colors, normals=normals)
+    labels = None
+    if "atlas_label" in columns:
+        labels = columns["atlas_label"].astype(np.int16)
+    names_by_id = [label_names[k] for k in sorted(label_names)] or None
+    return PlyCloud(points=points, colors=colors, normals=normals, labels=labels,
+                    label_names=names_by_id)
 
 
 def count_ply_vertices(path: Path) -> int:
