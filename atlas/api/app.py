@@ -84,6 +84,9 @@ def presets() -> dict[str, Any]:
             "run_dense": p.run_dense,
             "mesh": p.mesh,
             "num_threads": p.num_threads,
+            "matcher": p.matcher,
+            "mono_depth": p.mono_depth,
+            "mapping_attempts": p.mapping_attempts,
         }
         for name, p in PRESETS.items()
     }
@@ -410,12 +413,25 @@ def scene_points_ply(project_id: str) -> FileResponse:
     return FileResponse(path, media_type="application/octet-stream")
 
 
+@app.get("/api/projects/{project_id}/scene/mono_depth.bin")
+def scene_mono_depth(project_id: str) -> FileResponse:
+    manifest, run_id = _latest_scene(project_id)
+    layer = manifest.get("mono_depth") or {}
+    path = storage.run_dir(project_id, run_id) / "scene" / "mono_depth.bin"
+    if layer.get("status") != "ok" or not path.exists():
+        raise HTTPException(404, "no monocular-depth hypothesis layer for this reconstruction")
+    return FileResponse(path, media_type="application/octet-stream")
+
+
 # ------------------------------------------------------------ model registry
 DEFAULT_REGISTRY = [
     ("colmap", "reconstruction", "https://github.com/colmap/colmap", "n/a (algorithmic)",
-     "BSD-3-Clause", "approved", "system binary", "Primary SfM + MVS engine. Verified at runtime via 'colmap help'."),
+     "BSD-3-Clause", "approved", "system binary", "Primary SfM + MVS engine. CUDA build detected from its own banner; dense PatchMatch needs CUDA."),
     ("open3d", "geometry", "https://github.com/isl-org/Open3D", "n/a (library)",
      "MIT", "approved", "optional", "Optional fast path for point-cloud filtering; NumPy fallback implemented."),
+    ("aliked_lightglue", "matching", "https://github.com/cvg/LightGlue", "ALIKED vits + LightGlue (from kornia or lightglue package)",
+     "Apache-2.0", "approved", "optional (not installed)",
+     "Learned local features and matching selected by matcher='lightglue'. Local install only; explicit request fails honestly when absent."),
     ("grounding_dino_tiny", "detection", "https://github.com/IDEA-Research/GroundingDINO",
      "IDEA-Research/grounding-dino-tiny", "Apache-2.0 (verify checkpoint card before use)",
      "experimental", "not installed", "Open-vocabulary boxes. Never auto-downloaded."),
@@ -423,10 +439,11 @@ DEFAULT_REGISTRY = [
      "Apache-2.0 (verify checkpoint)", "experimental", "not installed", "Box-prompted masks. Never auto-downloaded."),
     ("depth_anything_v2_small", "depth cue", "https://github.com/DepthAnything/Depth-Anything-V2",
      "depth-anything-v2-small", "Apache-2.0 (Small only; Base/Large/Giant are CC-BY-NC-4.0)",
-     "research-only", "not installed", "Optional depth hypothesis; not a metric source."),
+     "approved", "optional (not installed)",
+     "Hypothesis-only layer. Scale is fitted per view to SfM points; never merged and never georeferenced. Never auto-downloaded."),
     ("hloc", "matching", "https://github.com/cvg/Hierarchical-Localization", "n/a",
      "Apache-2.0 (repo), per-checkpoint licences differ", "deferred", "not installed",
-     "ALIKED + LightGlue learned matching path; needs its own benchmark on-device."),
+     "Full hLoc pipeline is not used; ATLAS implements ALIKED+LightGlue directly to keep the edge footprint small."),
     ("mast3r", "matching", "https://github.com/naver/mast3r", "n/a",
      "CC-BY-NC-SA-4.0", "excluded", "not installed", "Non-commercial: excluded from ATLAS."),
     ("vggt", "reconstruction", "https://github.com/facebookresearch/vggt", "n/a",
@@ -438,16 +455,19 @@ DEFAULT_REGISTRY = [
 
 
 def _seed_registry() -> None:
+    """Keep the registry current across upgrades, not just on first boot."""
     with db.session(_db()) as conn:
-        existing = (db.query_one(conn, "SELECT COUNT(*) AS c FROM model_registry") or {"c": 0})["c"]
-        if existing:
-            return
         for name, role, repo, ckpt, licence, status, version, notes in DEFAULT_REGISTRY:
-            db.insert(conn, "model_registry", {
-                "id": db.new_id(), "name": name, "role": role, "repository": repo,
-                "checkpoint": ckpt, "licence": licence, "status": status,
-                "version": version, "notes": notes, "updated_at": db.utcnow(),
-            })
+            values = {
+                "name": name, "role": role, "repository": repo, "checkpoint": ckpt,
+                "licence": licence, "status": status, "version": version,
+                "notes": notes, "updated_at": db.utcnow(),
+            }
+            existing = db.query_one(conn, "SELECT id FROM model_registry WHERE name = ?", (name,))
+            if existing:
+                db.update(conn, "model_registry", "id", existing["id"], values)
+            else:
+                db.insert(conn, "model_registry", {"id": db.new_id(), **values})
 
 
 # --------------------------------------------------------------------- the rail

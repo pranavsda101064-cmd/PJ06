@@ -5,10 +5,14 @@ Ubuntu ARM64 (Jetson Orin Nano) without edits.
 
 Environment variables
 ---------------------
-ATLAS_DATA_ROOT     Root directory for projects, database and derived assets.
-ATLAS_COLMAP        Path to the COLMAP executable (default: "colmap" on PATH).
-ATLAS_ALLOW_GPU     "1" to let COLMAP use CUDA when it was built with it.
-ATLAS_HOST/PORT     Bind address for the API server.
+ATLAS_DATA_ROOT      Root directory for projects, database and derived assets.
+ATLAS_COLMAP         Path to the COLMAP executable (default: "colmap" on PATH).
+ATLAS_COLMAP_DENSE   Optional separate CUDA-enabled COLMAP used for dense MVS.
+ATLAS_MODELS_DIR     Where local model checkpoints live (default: <data>/models).
+ATLAS_DEPTH_MODEL    Local path to a Depth Anything V2 checkpoint directory.
+ATLAS_ALLOW_GPU      "1" to let COLMAP use CUDA when it was built with it.
+ATLAS_MONO_DEPTH     "1" to allow the optional monocular-depth hypothesis layer.
+ATLAS_HOST/PORT      Bind address for the API server.
 """
 from __future__ import annotations
 
@@ -31,7 +35,11 @@ def _bool(name: str, default: bool) -> bool:
 class Settings:
     data_root: Path
     colmap_binary: str
+    colmap_dense_binary: str
+    models_dir: Path
+    depth_model: str
     allow_gpu: bool
+    allow_mono_depth: bool
     host: str
     port: int
     max_upload_mb: int
@@ -51,10 +59,19 @@ class Settings:
 def get_settings() -> Settings:
     root = os.environ.get("ATLAS_DATA_ROOT")
     data_root = Path(root).expanduser().resolve() if root else (REPO_ROOT / "data")
+    models_root = os.environ.get("ATLAS_MODELS_DIR")
+    models_dir = Path(models_root).expanduser().resolve() if models_root else (data_root / "models")
+    depth_model = os.environ.get(
+        "ATLAS_DEPTH_MODEL", str(models_dir / "depth-anything-v2-small")
+    )
     return Settings(
         data_root=data_root,
         colmap_binary=os.environ.get("ATLAS_COLMAP", "colmap"),
+        colmap_dense_binary=os.environ.get("ATLAS_COLMAP_DENSE", ""),
+        models_dir=models_dir,
+        depth_model=depth_model,
         allow_gpu=_bool("ATLAS_ALLOW_GPU", False),
+        allow_mono_depth=_bool("ATLAS_MONO_DEPTH", False),
         host=os.environ.get("ATLAS_HOST", "127.0.0.1"),
         port=int(os.environ.get("ATLAS_PORT", "8000")),
         max_upload_mb=int(os.environ.get("ATLAS_MAX_UPLOAD_MB", "512")),

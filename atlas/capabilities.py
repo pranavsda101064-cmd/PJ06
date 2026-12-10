@@ -10,22 +10,10 @@ import importlib
 import importlib.util
 import json
 import shutil
-import subprocess
 from functools import lru_cache
 from typing import Any
 
 from .config import get_settings
-
-
-def _run(cmd: list[str], timeout: float = 20.0) -> tuple[bool, str]:
-    try:
-        proc = subprocess.run(
-            cmd, capture_output=True, text=True, timeout=timeout, check=False
-        )
-    except (OSError, subprocess.SubprocessError) as exc:
-        return False, f"{type(exc).__name__}: {exc}"
-    out = (proc.stdout or "") + (proc.stderr or "")
-    return proc.returncode == 0, out.strip()
 
 
 def _module_version(name: str) -> str | None:
@@ -42,19 +30,13 @@ def _module_version(name: str) -> str | None:
 def get_capabilities() -> dict[str, Any]:
     settings = get_settings()
 
-    binary = settings.colmap_binary
-    resolved = shutil.which(binary) or (binary if _is_executable_file(binary) else None)
-    colmap_version = None
-    colmap_error = None
-    if resolved:
-        ok, out = _run([resolved, "help"], timeout=30)
-        if ok or "COLMAP" in out:
-            first = out.splitlines()[0].strip() if out else "unknown"
-            colmap_version = first
-        else:
-            colmap_error = out[:400]
-    else:
-        colmap_error = f"executable not found: {binary}"
+    from .reconstruction import discovery
+
+    probe = discovery.discover_colmap(settings, prefer_cuda=True)
+    dense_probe = discovery.discover_dense_colmap(settings)
+    colmap_version = probe.version if probe is not None else None
+    colmap_error = probe.error if probe is not None else "executable not found"
+    resolved = probe.path if probe is not None and probe.error is None else None
 
     ffmpeg = shutil.which("ffmpeg")
     ffprobe = shutil.which("ffprobe")
@@ -75,11 +57,20 @@ def get_capabilities() -> dict[str, Any]:
         except Exception as exc:  # pragma: no cover - import guard
             torch_info = {"present": False, "error": f"{type(exc).__name__}: {exc}"}
 
+    from .geometry.mono_depth import depth_available
+    from .reconstruction.lightglue_backend import lightglue_available
+
+    lg_ok, lg_reason = lightglue_available()
+    depth_ok, depth_reason = depth_available(None, settings)
+
     return {
         "colmap": {
             "binary": resolved,
             "version": colmap_version,
             "error": colmap_error,
+            "cuda": bool(probe.cuda) if probe is not None else False,
+            "dense_binary": dense_probe.path if dense_probe is not None else None,
+            "dense_cuda": bool(dense_probe.cuda) if dense_probe is not None else False,
             "gpu_enabled_in_atlas": settings.allow_gpu,
         },
         "pycolmap": {"version": _module_version("pycolmap")},
@@ -89,6 +80,13 @@ def get_capabilities() -> dict[str, Any]:
         "opencv": {"version": _module_version("cv2")},
         "ffmpeg": {"path": ffmpeg, "ffprobe": ffprobe},
         "torch": torch_info,
+        "lightglue": {"available": lg_ok, "reason": lg_reason},
+        "mono_depth": {
+            "available": depth_ok,
+            "reason": depth_reason,
+            "model": str(settings.depth_model),
+            "allowed": settings.allow_mono_depth,
+        },
         "node": {"path": shutil.which("node")},
         "data_root": str(settings.data_root),
         "platform": {
@@ -96,14 +94,6 @@ def get_capabilities() -> dict[str, Any]:
             "python": _python_version(),
         },
     }
-
-
-def _is_executable_file(path: str) -> bool:
-    import os
-    from pathlib import Path
-
-    p = Path(path)
-    return p.is_file() and os.access(p, os.X_OK)
 
 
 def _python_version() -> str:

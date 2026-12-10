@@ -26,14 +26,26 @@ class ReconstructionConfig:
     max_image_size: int = 1600
     max_num_features: int = 8192
     single_camera: bool = True
-    matcher: str = "auto"              # auto | exhaustive | sequential
+    matcher: str = "auto"              # auto | exhaustive | sequential | lightglue
     exhaustive_limit: int = 80
+    # ALIKED + LightGlue: learned local features. Capped for 8 GB edge devices.
+    lightglue_max_keypoints: int = 2048
+    lightglue_min_confidence: float = 0.55
+    lightglue_overlap: int = 10        # sequential window when images > exhaustive_limit
     run_dense: str = "auto"            # auto | on | off
     dense_max_image_size: int = 1200
     geometric_consistency: bool = True
+    # Fused stereo points below this are not published as dense_mvs; the run
+    # falls back to labelled densified_sparse geometry instead.
+    dense_min_points: int = 2000
     num_threads: int = 4
     use_gpu: bool = False
     mesh: bool = False
+    # Monocular depth is a hypothesis layer only. "off" is the default so the
+    # app never spends edge CPU on a model the operator has not installed.
+    mono_depth: str = "off"            # off | auto | on
+    mono_depth_max_views: int = 6
+    mono_depth_points_per_view: int = 20000
     # How many times to run incremental mapping before keeping the widest model.
     # Mapping is not deterministic, so extra attempts rescue captures that would
     # otherwise register only a handful of cameras. Preview trades that for speed.
@@ -98,7 +110,12 @@ class Reconstructor(Protocol):
 
 
 def build_reconstructor(prefer: str = "auto") -> Reconstructor:
-    """Pick the best available engine: CLI COLMAP first, then pycolmap."""
+    """Pick the best available engine: CLI COLMAP first, then pycolmap.
+
+    The CLI adapter discovers a wheel-adjacent or PATH COLMAP (including a
+    CUDA build dropped next to the Python environment), so a CUDA dense build is
+    preferred automatically whenever one exists.
+    """
     from .colmap_cli import ColmapCliReconstructor
     from .pycolmap_backend import PycolmapReconstructor
 

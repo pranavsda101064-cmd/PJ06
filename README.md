@@ -24,6 +24,23 @@ python -m atlas serve            # http://127.0.0.1:8000/
 Needs COLMAP for reconstruction (`sudo apt-get install colmap`), and ffmpeg for
 video input. Both are probed at runtime, never assumed.
 
+### Optional edge upgrades (operator-installed)
+
+| Capability | Install | Enable |
+|---|---|---|
+| Dense MVS | CUDA COLMAP build at `ATLAS_COLMAP_DENSE` or beside the interpreter | `run_dense="auto"` (default) |
+| Repeatable matching | `pip install torch kornia` (or `lightglue`) | `matcher="lightglue"` |
+| Mono-depth hypothesis | `pip install torch transformers` + local Depth Anything V2 Small snapshot | `ATLAS_MONO_DEPTH=1`, `mono_depth="auto"` |
+
+The CUDA COLMAP binary and the Depth Anything snapshot are supplied by the
+operator. The only network fetch is the public ALIKED/LightGlue checkpoint, which
+is pulled once into the local torch cache the first time `matcher="lightglue"`
+actually runs; later runs are offline.
+
+`python -m atlas doctor` prints the detected CUDA state, dense binary,
+ALIKED+LightGlue readiness and depth checkpoint path. Any missing piece is
+reported as absent and the pipeline continues with labelled sparse geometry.
+
 ## Railway inspection
 
 The same capture pipeline doubles as a rolling-stock examination record: uploaded
@@ -41,7 +58,7 @@ See [docs/ATLAS_RAILWAY_INSPECTION.md](docs/ATLAS_RAILWAY_INSPECTION.md).
     frontend/   React + TypeScript + Three.js; build once, ship frontend/dist
     scripts/    audit (read-only), setup, run, benchmark
     docs/       specification, architecture, schema, coordinates, validation, plan
-    tests/      pytest suite (19 tests)
+    tests/      pytest suite (70 tests)
 
 ## Documentation
 

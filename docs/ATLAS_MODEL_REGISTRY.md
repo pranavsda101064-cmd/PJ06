@@ -2,8 +2,10 @@
 
 ## 1. Rules
 
-- Nothing is downloaded automatically. Not at import, not at first use, not in a
-  background thread.
+- Nothing is downloaded implicitly, with one exception: the public ALIKED/LightGlue
+  weights are fetched once into the local torch cache on the first explicit
+  `matcher="lightglue"` run. Depth Anything V2 and every other checkpoint stay
+  operator-supplied, and nothing is fetched at import or in a background thread.
 - Every model has an explicit licence note. Anything non-commercial, or carrying a
   field-of-use restriction, is excluded from this deployment rather than quietly
   included.
@@ -15,20 +17,80 @@ The registry is seeded into the `model_registry` table and served at `/api/model
 
 | Name | Role | Licence note | Status | Why |
 |---|---|---|---|---|
-| COLMAP | reconstruction | BSD-3-Clause | approved | reference SfM/MVS implementation; probed at runtime via `colmap help` |
-| Open3D | geometry | MIT | optional | fast filtering; NumPy fallback exists |
+| COLMAP (CPU) | reconstruction | BSD-3-Clause | approved | reference SfM; probed at runtime via `colmap help`; dense MVS unavailable without CUDA |
+| COLMAP (CUDA build) | dense MVS | BSD-3-Clause | approved (operator supplied) | detected from its own `with CUDA` banner; preferred for PatchMatch stereo when present |
 | pycolmap | reconstruction | BSD-3-Clause | optional | in-process COLMAP; no dense MVS |
+| Open3D | geometry | MIT | optional | fast filtering; NumPy fallback exists |
+| ALIKED + LightGlue | matching | Apache-2.0 | approved (optional install) | repeatable correspondences on low-texture captures; selected by `matcher="lightglue"` |
 | GroundingDINO tiny | detection | Apache-2.0 (verify the checkpoint card) | experimental | open-vocabulary boxes, small enough for the edge |
 | SAM 2 (tiny/small) | segmentation | Apache-2.0 (verify the checkpoint card) | experimental | box-prompted masks; operator supplies the checkpoint path |
-| Depth Anything V2 Small | depth hint | Apache-2.0 (Small only; Base/Large/Giant are CC-BY-NC-4.0) | research-only | optional cue, never a metric source |
-| hLoc (ALIKED + LightGlue) | matching | mixed, per-checkpoint | deferred | must be benchmarked on-device before adoption |
+| Depth Anything V2 Small | depth hypothesis | Apache-2.0 (Small only; Base/Large/Giant are CC-BY-NC-4.0) | approved (optional install) | fills unobserved regions only; scale fitted to SfM, never georeferenced |
+| hLoc | matching | Apache-2.0 repo, per-checkpoint licences differ | deferred | not used; ATLAS calls ALIKED+LightGlue directly to keep the edge footprint small |
 | MASt3R | matching | CC-BY-NC-SA-4.0 | **excluded** | non-commercial |
 | VGGT | reconstruction | FAIR non-commercial + acceptable-use restriction (transportation) | **excluded** | field-of-use conflict for railway/transport work |
 | VGGT-Omega | reconstruction | as above | **excluded** | as above |
 
 Exclusions are decisions, not oversights. If a licence changes, revisit them.
 
-## 3. Installing perception (opt-in, requires your approval)
+## 3. Dense stereo, matching, and depth
+
+### 3.1 CUDA COLMAP for dense MVS
+
+Atlas runs sparse SfM with any COLMAP build. `patch_match_stereo` needs CUDA.
+Point `ATLAS_COLMAP_DENSE` at a CUDA build, or drop `colmap.exe` next to the
+Python interpreter. `python -m atlas doctor` prints the detected binary and its
+CUDA state. The fused cloud is gated at `dense_min_points` (default 2,000); below
+that the run keeps labelled `densified_sparse` geometry and records
+`dense_status: "rejected"`.
+
+### 3.2 ALIKED + LightGlue
+
+```bash
+python -m pip install torch kornia      # or: pip install lightglue
+```
+
+Then request it per run: `matcher="lightglue"` (API override or run config). It is
+not the default because it adds ~2 GB of runtime and must be benchmarked on the
+device. If it is requested but absent, the run fails with an explicit reason -
+there is no silent fallback to SIFT. Keypoints are written in the original image
+coordinate system and COLMAP's `geometric_verifier` produces the inlier masks the
+mapper consumes.
+
+The first run downloads the public ALIKED/LightGlue checkpoints into the local
+torch cache, so a cold machine needs network access; later runs are offline.
+Benchmark on the actual capture: on repetitive or near-planar synthetic views
+ALIKED+LightGlue can register far fewer cameras than SIFT even though two-view
+inlier counts look high. COLMAP's own ALIKED+LightGlue matcher shows the same
+collapse on such data, so this is a capture limitation rather than a fallback in
+the adapter. On a 33-image indoor room clip the same adapter registered 25 cameras,
+so validate per capture rather than treating the synthetic collapse as universal.
+
+### 3.3 Depth Anything V2 Small (hypothesis only)
+
+Place a transformers-format snapshot at `ATLAS_DEPTH_MODEL`
+(default `<data>/models/depth-anything-v2-small`) and set
+`ATLAS_MONO_DEPTH=1` plus `mono_depth="auto"` in the run. ATLAS never downloads
+weights (`local_files_only=True`) and reports an absent checkpoint as absent.
+
+The prediction is fitted per view to projected SfM points with a robust affine
+fit. Only pixels farther than a fraction of the scene diagonal from any proven
+point are emitted. The output is written to a separate `scene/mono_depth.ply` /
+`mono_depth.bin`, the viewer shows it as a transparent, separately-toggleable
+layer, and the manifest records:
+
+```json
+"mono_depth": {
+  "role": "hypothesis",
+  "scale_status": "relative, fitted to sfm",
+  "georeferenced": false,
+  "status": "ok"
+}
+```
+
+It is never merged into the point cloud, never used for geometric metrics, and
+never feeds back into SfM.
+
+## 4. Installing perception (opt-in, requires your approval)
 
 These commands are for the Jetson and are intentionally not automated. Run them
 only after deciding the extra ~2 GB of disk and the RAM cost are acceptable:

@@ -116,8 +116,23 @@ export type Scene = {
   objects: SceneObject[];
   relationships: { subject_id: string; predicate: string; object_id: string; distance: number; confidence: number; rule: string }[];
   geometry_source?: string;
+  geometry_label?: string;
   dense_status?: string;
   dense_reason?: string;
+  dense_report?: { fused_points?: number; min_points?: number; status?: string; binary?: string } | null;
+  matcher?: string;
+  mono_depth?: {
+    status: string;
+    reason?: string;
+    role?: string;
+    georeferenced?: boolean;
+    scale_status?: string;
+    points?: number;
+    fitted_views?: number;
+    points_binary?: string | null;
+    points_ply?: string | null;
+    note?: string;
+  } | null;
   unregistered_images?: string[];
   mesh_ply?: string | null;
   perception?: Record<string, unknown>;
@@ -254,6 +269,7 @@ export const api = {
   cancelJob: (id: string) => req<{ cancelled: boolean }>("/api/jobs/" + id + "/cancel", { method: "POST" }),
   scene: (projectId: string) => req<Scene>("/api/projects/" + projectId + "/scene"),
   pointsUrl: (projectId: string) => "/api/projects/" + projectId + "/scene/points.bin",
+  monoDepthUrl: (projectId: string) => "/api/projects/" + projectId + "/scene/mono_depth.bin",
   meshUrl: (projectId: string) => "/api/projects/" + projectId + "/scene/mesh.ply",
   models: () => req<any[]>("/api/models"),
   run: (id: string) => req<any>("/api/runs/" + id),

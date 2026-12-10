@@ -8,13 +8,14 @@ const LAYER_DEFS = [
   { key: "cameras", label: "Camera positions" },
   { key: "objects", label: "Semantic objects" },
   { key: "mesh", label: "Mesh surface" },
+  { key: "mono", label: "Mono-depth hypothesis (unverified)" },
 ] as const;
 
 export default function Explorer({ projectId, onBack }: { projectId: string; onBack: () => void }) {
   const [scene, setScene] = useState<Scene | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [selectedId, setSelectedId] = useState<string | null>(null);
-  const [layers, setLayers] = useState({ points: true, cameras: true, objects: true, mesh: true });
+  const [layers, setLayers] = useState({ points: true, cameras: true, objects: true, mesh: true, mono: false });
   const [search, setSearch] = useState("");
 
   useEffect(() => {
@@ -27,6 +28,7 @@ export default function Explorer({ projectId, onBack }: { projectId: string; onB
   const selected = useMemo(() => scene?.objects.find((o) => o.id === selectedId) ?? null, [scene, selectedId]);
 
   const pointsUrl = api.pointsUrl(projectId);
+  const monoDepthUrl = api.monoDepthUrl(projectId);
 
   const filteredObjects = useMemo(() => {
     if (!scene) return [];
@@ -81,13 +83,34 @@ export default function Explorer({ projectId, onBack }: { projectId: string; onB
           <span>Reproj. error</span>
           <b>{scene.metrics.mean_reprojection_error != null ? scene.metrics.mean_reprojection_error.toFixed(3) + " px" : "-"}</b>
         </div>
-        <div className="stat"><span>Geometry</span><b>{scene.geometry_source}</b></div>
+        <div className="stat"><span>Geometry</span><b>{scene.geometry_label ?? scene.geometry_source}</b></div>
+        <div className="stat"><span>Matcher</span><b>{scene.matcher ?? "-"}</b></div>
+        {scene.dense_status && (
+          <div className="stat"><span>Dense MVS</span><b>{scene.dense_status}</b></div>
+        )}
         <div className="stat"><span>Scene v</span><b>{scene.version}</b></div>
         {scene.pointcloud?.method === "densified_sparse" && (
           <div className="hint small">
             Sparse geometry filled out to {scene.points.count.toLocaleString()} points from{" "}
             {(scene.pointcloud.density_notes?.sparse_points ?? scene.metrics.sparse_points).toLocaleString()} proven
-            points. No new depth invented: pixels were projected onto the solved surface.
+            points. Interpolated points are coloured from the source images; no stereo depth was invented.
+          </div>
+        )}
+        {scene.dense_report && (
+          <div className="hint small">
+            Dense gate: {scene.dense_report.fused_points?.toLocaleString() ?? "?"} fused stereo points
+            (minimum {scene.dense_report.min_points?.toLocaleString() ?? "?"}) - {scene.dense_report.status}.
+            {scene.dense_reason ? " " + scene.dense_reason : ""}
+          </div>
+        )}
+        {scene.mono_depth && scene.mono_depth.status !== "disabled" && (
+          <div className={"hint small " + (scene.mono_depth.status === "ok" ? "" : "muted")}>
+            <b>Hypothesis layer:</b>{" "}
+            {scene.mono_depth.status === "ok"
+              ? `${scene.mono_depth.points?.toLocaleString() ?? 0} Depth Anything V2 points in unseen regions, ${scene.mono_depth.fitted_views ?? 0} view(s) fitted.`
+              : scene.mono_depth.reason || scene.mono_depth.status}
+            {" "}Scale is {scene.mono_depth.scale_status ?? "relative"}; georeferenced:{" "}
+            {String(scene.mono_depth.georeferenced ?? false)}. Never merged into the reconstruction.
           </div>
         )}
         {(scene.unregistered_images?.length ?? 0) > 0 && (
@@ -101,6 +124,7 @@ export default function Explorer({ projectId, onBack }: { projectId: string; onB
           <Viewer3D
             scene={scene}
             pointsUrl={pointsUrl}
+            monoDepthUrl={monoDepthUrl}
             projectId={projectId}
             selectedId={selectedId}
             onSelect={setSelectedId}

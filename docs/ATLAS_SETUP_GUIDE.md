@@ -6,7 +6,7 @@
 cd D:\Hackthon\PJ06
 python -m pip install -r requirements-edge.txt
 python -m pip install pytest              # tests only
-python -m pytest -q                       # 19 tests
+python -m pytest -q                       # 70 tests
 
 cd frontend
 npm install

@@ -10,6 +10,12 @@ What is honest instead: take the surface SfM proved, and explain the pixels each
 view can actually see about it. Points come from interpolating between proven
 neighbours and from projected image planes sitting exactly on observed geometry.
 Everything rendered lies on a surface a camera measured.
+
+The previous implementation built an (P x W*H) alignment matrix and painted
+interpolated points with their nearest neighbour's colour. This version projects
+NA sparse points into a view once, splats a sparse depth buffer, and samples the
+real image for every point it emits - so a filled region looks like the photo it
+came from, not like a stretched block of colour.
 """
 from __future__ import annotations
 
@@ -19,8 +25,10 @@ from typing import Any, Sequence
 
 import numpy as np
 from PIL import Image
+from scipy.ndimage import distance_transform_edt
 from scipy.spatial import cKDTree
 
+from ..reconstruction.parsing import Image as ColmapImage
 from ..reconstruction.parsing import SparseModel
 
 
@@ -33,13 +41,11 @@ class DensifyConfig:
     spacing: float = 0.0035        # spacing between interpolated points
     on_surface: float = 0.01       # how close a rendered point must sit to proven surface
     working_scale: int = 4
+    max_colour_views: int = 16
 
 
-def _project_plane(model: SparseModel, image_name: str, scale: int) -> tuple[np.ndarray, np.ndarray]:
-    """Unproject every pixel of one view to a ray, at the working resolution."""
-    image = next((i for i in model.images.values() if i.name == image_name), None)
-    if image is None:
-        raise KeyError(image_name)
+def _view_rays(model: SparseModel, image: ColmapImage, scale: int) -> tuple[np.ndarray, np.ndarray, int, int]:
+    """Unit world-space ray per pixel of one view, at the working resolution."""
     cam = model.cameras[image.camera_id]
     width = max(2, cam.width // scale)
     height = max(2, cam.height // scale)
@@ -47,8 +53,15 @@ def _project_plane(model: SparseModel, image_name: str, scale: int) -> tuple[np.
     xs = (uu.ravel() * scale - cam.cx) / cam.fx
     ys = (vv.ravel() * scale - cam.cy) / cam.fy
     # Undo the radial term so the ray is the one COLMAP would project back.
-    if cam.model in ("SIMPLE_RADIAL", "RADIAL", "OPENCV") and len(cam.params) >= 4:
-        k1 = float(cam.params[-1]) if cam.model == "SIMPLE_RADIAL" else float(cam.params[4])
+    if cam.model == "SIMPLE_RADIAL" and len(cam.params) >= 4:
+        k1 = float(cam.params[3])
+    elif cam.model == "RADIAL" and len(cam.params) >= 4:
+        k1 = float(cam.params[3])
+    elif cam.model == "OPENCV" and len(cam.params) >= 5:
+        k1 = float(cam.params[4])
+    else:
+        k1 = 0.0
+    if k1:
         xt, yt = xs.copy(), ys.copy()
         for _ in range(8):
             factor = 1.0 / (1.0 + k1 * (xt * xt + yt * yt))
@@ -57,7 +70,110 @@ def _project_plane(model: SparseModel, image_name: str, scale: int) -> tuple[np.
     rays_cam = np.stack([xs, ys, np.ones_like(xs)], axis=1)
     rays_world = rays_cam @ image.rotation_w2c().T
     rays_world /= np.linalg.norm(rays_world, axis=1, keepdims=True)
-    return rays_world, np.asarray(image.center(), dtype=np.float64)
+    return rays_world, np.asarray(image.center(), dtype=np.float64), width, height
+
+
+def _sample_colours(
+    points: np.ndarray,
+    images_dir: Path,
+    model: SparseModel,
+    tree: cKDTree,
+    sparse_colour: np.ndarray,
+    max_views: int,
+) -> np.ndarray:
+    """Colour each point from a real image pixel; fall back to nearest proven point."""
+    n = len(points)
+    colours = np.zeros((n, 3), np.float32)
+    assigned = np.zeros(n, dtype=bool)
+    if n == 0:
+        return colours
+
+    centre = np.median(points, axis=0)
+    views = sorted(
+        model.images.values(),
+        key=lambda im: float(np.linalg.norm(np.asarray(im.center()) - centre)),
+    )[: max(1, max_views)]
+    for image in views:
+        cam = model.cameras.get(image.camera_id)
+        path = images_dir / image.name
+        if cam is None or not path.exists():
+            continue
+        rot = image.rotation_w2c()
+        to_cam = (points - np.asarray(image.center(), dtype=np.float64)) @ rot.T
+        depth = to_cam[:, 2]
+        front = depth > 1e-6
+        if not front.any():
+            continue
+        u = cam.cx + cam.fx * (to_cam[:, 0] / np.maximum(depth, 1e-9))
+        v = cam.cy + cam.fy * (to_cam[:, 1] / np.maximum(depth, 1e-9))
+        inside = front & (u >= 0) & (u < cam.width) & (v >= 0) & (v < cam.height)
+        take = inside & ~assigned
+        if not take.any():
+            continue
+        raw = Image.open(path).convert("RGB")
+        if raw.size != (cam.width, cam.height):
+            raw = raw.resize((cam.width, cam.height), Image.BILINEAR)
+        pixels = np.asarray(raw, dtype=np.uint8)
+        px = np.clip(u[take].astype(np.int64), 0, cam.width - 1)
+        py = np.clip(v[take].astype(np.int64), 0, cam.height - 1)
+        colours[take] = pixels[py, px].astype(np.float32) / 255.0
+        assigned |= take
+        if assigned.all():
+            break
+
+    if not assigned.all():
+        _, nearest = tree.query(points[~assigned], k=1)
+        colours[~assigned] = sparse_colour[nearest]
+    return colours
+
+
+def _splat_depth(
+    model: SparseModel,
+    image: ColmapImage,
+    sparse: np.ndarray,
+    scale: int,
+    radius_px: float,
+) -> tuple[np.ndarray, np.ndarray, int, int] | None:
+    """Project proven points into a view and fill a sparse depth buffer."""
+    cam = model.cameras.get(image.camera_id)
+    if cam is None:
+        return None
+    rot = image.rotation_w2c()
+    to_cam = (sparse - np.asarray(image.center(), dtype=np.float64)) @ rot.T
+    depth = to_cam[:, 2]
+    front = depth > 1e-6
+    if front.sum() < 4:
+        return None
+    u = cam.cx + cam.fx * (to_cam[:, 0] / np.maximum(depth, 1e-9))
+    v = cam.cy + cam.fy * (to_cam[:, 1] / np.maximum(depth, 1e-9))
+    inside = front & (u >= 0) & (u < cam.width) & (v >= 0) & (v < cam.height)
+    if inside.sum() < 4:
+        return None
+
+    width = max(2, cam.width // scale)
+    height = max(2, cam.height // scale)
+    buffer = np.full((height, width), np.inf, dtype=np.float32)
+    pu = np.clip((u[inside] / scale).astype(np.int64), 0, width - 1)
+    pv = np.clip((v[inside] / scale).astype(np.int64), 0, height - 1)
+    np.minimum.at(buffer, (pv, pu), depth[inside].astype(np.float32))
+
+    known = np.isfinite(buffer)
+    if known.sum() < 4:
+        return None
+    distance, indices = distance_transform_edt(~known, return_indices=True)
+    filled = buffer[tuple(indices)]
+    mask = distance <= max(0.5, radius_px)
+    anchor = np.where(mask, filled, 0.0).astype(np.float32)
+    return anchor, np.asarray(image.center(), dtype=np.float64), width, height
+
+
+def _image_pixels(path: Path, cam: Any, width: int, height: int) -> np.ndarray:
+    raw = Image.open(path).convert("RGB")
+    if raw.size != (cam.width, cam.height):
+        raw = raw.resize((cam.width, cam.height), Image.BILINEAR)
+    if (width, height) != (cam.width, cam.height):
+        raw = raw.resize((width, height), Image.BILINEAR)
+    return np.asarray(raw, dtype=np.float32).reshape(-1, 3) / 255.0
 
 
 def densify(
@@ -69,11 +185,11 @@ def densify(
     config = config or DensifyConfig()
     images_dir = Path(images_dir)
     sparse = model.points.astype(np.float64)
-    sparse_colour = model.colors.astype(np.float32) / 255.0
     if len(sparse) < 20:
         return (np.zeros((0, 3), np.float32), np.zeros((0, 3), np.uint8),
                 {"reason": f"only {len(sparse)} proven points; nothing to densify from"})
 
+    sparse_colour = model.colors.astype(np.float32) / 255.0
     diagonal = float(np.linalg.norm(sparse.max(axis=0) - sparse.min(axis=0))) or 1.0
     budget = int(min(config.max_points, max(len(sparse), len(sparse) * config.target_ratio)))
     notes: dict[str, Any] = {"sparse_points": int(len(sparse)), "budget": budget,
@@ -86,23 +202,24 @@ def densify(
     offsets = np.array([[a, b, c] for a in steps for b in steps for c in steps]) * spacing
     offsets = offsets[np.linalg.norm(offsets, axis=1) <= spacing * 1.01]
     candidates = (sparse[:, None, :] + offsets[None, :, :]).reshape(-1, 3)
-    keep_colour = np.tile(sparse_colour, (len(offsets), 1))
     distance, _ = tree.query(candidates, k=1)
-    # Accepted only when the sampled colour at the same place is consistent, which
-    # stops interpolation from smearing across an edge of the object.
     inside = distance < spacing * 0.55
-    interp_points, interp_colour = candidates[inside], keep_colour[inside]
+    interp_points = candidates[inside]
     notes["interpolated"] = int(inside.sum())
 
     # 1b. a lone stray proved point (a triangulation slip) would otherwise stretch
     # the bounds and swallow the real surface in the voxel grid downstream.
-    if len(candidates[inside]) and len(sparse):
+    if len(interp_points):
         centre = np.median(sparse, axis=0)
         reach = np.linalg.norm(interp_points - centre, axis=1)
         limit = float(np.percentile(reach, 99.5))
         keep = reach <= limit
-        interp_points, interp_colour = interp_points[keep], interp_colour[keep]
+        interp_points = interp_points[keep]
         notes["trimmed_strays"] = int((~keep).sum())
+    interp_colour = _sample_colours(
+        interp_points, images_dir, model, tree, sparse_colour, config.max_colour_views
+    )
+    notes["interpolated_colour"] = "sampled from source images"
 
     # 2. imprint: project each view's image plane onto the proven surface
     rendered_points: list[np.ndarray] = []
@@ -113,38 +230,24 @@ def densify(
         path = images_dir / image.name
         if not path.exists():
             continue
-        cam = model.cameras[image.camera_id]
-        rays, origin = _project_plane(model, image.name, config.working_scale)
-        # Depth of each ray where it meets the proven surface: start from the
-        # nearest proven point of the view and refine along the ray.
-        to_points = sparse - origin
-        depths = np.linalg.norm(to_points, axis=1)
-        direction = to_points / np.maximum(depths, 1e-9)[:, None]
-        alignment = direction @ rays.T                      # (sparse, pixels)
-        best = np.argmax(alignment, axis=1)
-        top = alignment[np.arange(len(sparse)), best]
-        usable = top > 0.9995
-        if not usable.any():
+        cam = model.cameras.get(image.camera_id)
+        if cam is None:
             continue
-        anchor_depth = np.zeros(len(rays))
-        anchor_colour = np.zeros((len(rays), 3), np.float32)
-        hit = np.zeros(len(rays), dtype=bool)
-        idx = np.flatnonzero(usable)
-        anchor_depth[best[idx]] = depths[idx]
-        anchor_colour[best[idx]] = sparse_colour[idx] * 0 + 1.0
-        hit[best[idx]] = True
-
-        width = max(2, cam.width // config.working_scale)
-        height = max(2, cam.height // config.working_scale)
-        raw = Image.open(path).convert("RGB")
-        if raw.size != (cam.width, cam.height):
-            raw = raw.resize((cam.width, cam.height), Image.BILINEAR)
-        pixels = np.asarray(raw.resize((width, height), Image.BILINEAR)).reshape(-1, 3)
-        pixels = pixels.astype(np.float32) / 255.0
-        world = origin + rays[hit] * anchor_depth[hit, None]
+        splat = _splat_depth(model, image, sparse, config.working_scale, radius_px=2.0)
+        if splat is None:
+            continue
+        anchor_depth, origin, width, height = splat
+        rays, _, _, _ = _view_rays(model, image, config.working_scale)
+        hit = anchor_depth.reshape(-1) > 0
+        if not hit.any():
+            continue
+        world = origin + rays[hit] * anchor_depth.reshape(-1)[hit, None]
         # Keep only imprints that really sit on measured surface.
         d2, _ = tree.query(world, k=1)
         ok = d2 < tolerance
+        if not ok.any():
+            continue
+        pixels = _image_pixels(path, cam, width, height)
         rendered_points.append(world[ok])
         rendered_colour.append(pixels[hit][ok])
     if rendered_points:
@@ -168,7 +271,7 @@ def densify(
         pick = np.random.default_rng(0).choice(len(points), budget, replace=False)
         points, colours = points[pick], colours[pick]
     notes["final"] = int(len(points))
-    return (points.astype(np.float32), (colours * 255).astype(np.uint8), notes)
+    return (points.astype(np.float32), (np.clip(colours, 0.0, 1.0) * 255).astype(np.uint8), notes)
 
 
 def spread_ratio(points: np.ndarray, centres: Sequence[Sequence[float]]) -> float:

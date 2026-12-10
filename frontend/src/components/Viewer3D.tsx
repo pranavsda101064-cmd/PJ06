@@ -9,11 +9,12 @@ function w2t(v: number[]): THREE.Vector3 {
   return new THREE.Vector3(v[0], v[2], -v[1]);
 }
 
-type Layers = { points: boolean; cameras: boolean; objects: boolean; mesh: boolean };
+type Layers = { points: boolean; cameras: boolean; objects: boolean; mesh: boolean; mono: boolean };
 
 export default function Viewer3D({
   scene,
   pointsUrl,
+  monoDepthUrl,
   projectId,
   selectedId,
   onSelect,
@@ -21,6 +22,7 @@ export default function Viewer3D({
 }: {
   scene: Scene;
   pointsUrl: string;
+  monoDepthUrl: string;
   projectId: string;
   selectedId: string | null;
   onSelect: (id: string | null) => void;
@@ -62,7 +64,8 @@ export default function Viewer3D({
     const cameraGroup = new THREE.Group();
     const objectGroup = new THREE.Group();
     const meshGroup = new THREE.Group();
-    sceneObj.add(pointsGroup, cameraGroup, objectGroup, meshGroup);
+    const monoGroup = new THREE.Group();
+    sceneObj.add(pointsGroup, cameraGroup, objectGroup, meshGroup, monoGroup);
 
     const animate = () => {
       stateRef.current.raf = requestAnimationFrame(animate);
@@ -94,7 +97,7 @@ export default function Viewer3D({
     };
     renderer.domElement.addEventListener("pointerdown", onPointerDown);
 
-    stateRef.current = { ...stateRef.current, renderer, sceneObj, camera, controls, grid, pointsGroup, cameraGroup, objectGroup, meshGroup, ro };
+    stateRef.current = { ...stateRef.current, renderer, sceneObj, camera, controls, grid, pointsGroup, cameraGroup, objectGroup, meshGroup, monoGroup, ro };
 
     return () => {
       cancelAnimationFrame(stateRef.current.raf);
@@ -121,50 +124,63 @@ export default function Viewer3D({
     };
     clearGroup(st.pointsGroup);
     clearGroup(st.meshGroup);
+    clearGroup(st.monoGroup);
 
-    fetch(pointsUrl)
-      .then((r) => r.arrayBuffer())
-      .then((buf) => {
-        if (cancelled) return;
-        const stride = 15;
-        const count = Math.floor(buf.byteLength / stride);
-        const pos = new Float32Array(count * 3);
-        const col = new Float32Array(count * 3);
-        const dv = new DataView(buf);
-        for (let i = 0; i < count; i++) {
-          const o = i * stride;
-          pos[i * 3] = dv.getFloat32(o, true);
-          pos[i * 3 + 1] = dv.getFloat32(o + 4, true);
-          pos[i * 3 + 2] = dv.getFloat32(o + 8, true);
-          col[i * 3] = dv.getUint8(o + 12) / 255;
-          col[i * 3 + 1] = dv.getUint8(o + 13) / 255;
-          col[i * 3 + 2] = dv.getUint8(o + 14) / 255;
-        }
-        // Convert to three.js axes in place.
-        for (let i = 0; i < count; i++) {
-          const x = pos[i * 3];
-          const y = pos[i * 3 + 1];
-          const z = pos[i * 3 + 2];
-          pos[i * 3] = x;
-          pos[i * 3 + 1] = z;
-          pos[i * 3 + 2] = -y;
-        }
-        const geo = new THREE.BufferGeometry();
-        geo.setAttribute("position", new THREE.BufferAttribute(pos, 3));
-        geo.setAttribute("color", new THREE.BufferAttribute(col, 3));
-        const diag = scene.points.diagonal || 1;
-        // Density decides the point size: a sparse cloud needs bigger dots to read
-        // as a surface, while a dense one should stay fine instead of clumping.
-        const perPoint = diag / Math.cbrt(Math.max(count, 1));
-        const mat = new THREE.PointsMaterial({
-          size: Math.max(diag / 2200, Math.min(diag / 260, perPoint * 1.6)),
-          vertexColors: true,
-          sizeAttenuation: true,
-        });
-        st.pointsGroup.add(new THREE.Points(geo, mat));
-        st.pointsGroup.visible = layers.points;
-      })
-      .catch(() => undefined);
+    const loadPoints = (url: string, group: THREE.Group, hypothesis: boolean) => {
+      const diag = scene.points.diagonal || 1;
+      fetch(url)
+        .then((r) => {
+          if (!r.ok) throw new Error("no layer");
+          return r.arrayBuffer();
+        })
+        .then((buf) => {
+          if (cancelled) return;
+          const stride = 15;
+          const count = Math.floor(buf.byteLength / stride);
+          const pos = new Float32Array(count * 3);
+          const col = new Float32Array(count * 3);
+          const dv = new DataView(buf);
+          for (let i = 0; i < count; i++) {
+            const o = i * stride;
+            pos[i * 3] = dv.getFloat32(o, true);
+            pos[i * 3 + 1] = dv.getFloat32(o + 4, true);
+            pos[i * 3 + 2] = dv.getFloat32(o + 8, true);
+            col[i * 3] = dv.getUint8(o + 12) / 255;
+            col[i * 3 + 1] = dv.getUint8(o + 13) / 255;
+            col[i * 3 + 2] = dv.getUint8(o + 14) / 255;
+          }
+          // Convert to three.js axes in place.
+          for (let i = 0; i < count; i++) {
+            const x = pos[i * 3];
+            const y = pos[i * 3 + 1];
+            const z = pos[i * 3 + 2];
+            pos[i * 3] = x;
+            pos[i * 3 + 1] = z;
+            pos[i * 3 + 2] = -y;
+          }
+          const geo = new THREE.BufferGeometry();
+          geo.setAttribute("position", new THREE.BufferAttribute(pos, 3));
+          geo.setAttribute("color", new THREE.BufferAttribute(col, 3));
+          // Density decides the point size: a sparse cloud needs bigger dots to read
+          // as a surface, while a dense one should stay fine instead of clumping.
+          const perPoint = diag / Math.cbrt(Math.max(count, 1));
+          const mat = new THREE.PointsMaterial({
+            size: Math.max(diag / 2200, Math.min(diag / 260, perPoint * 1.6)),
+            vertexColors: true,
+            sizeAttenuation: true,
+            transparent: hypothesis,
+            opacity: hypothesis ? 0.45 : 1,
+          });
+          group.add(new THREE.Points(geo, mat));
+          group.visible = hypothesis ? layers.mono : layers.points;
+        })
+        .catch(() => undefined);
+    };
+
+    loadPoints(pointsUrl, st.pointsGroup, false);
+    if (scene.mono_depth?.status === "ok" && monoDepthUrl) {
+      loadPoints(monoDepthUrl, st.monoGroup, true);
+    }
 
     if (scene.mesh_ply && projectId) {
       import("three/examples/jsm/loaders/PLYLoader.js")
@@ -190,7 +206,7 @@ export default function Viewer3D({
     return () => {
       cancelled = true;
     };
-  }, [pointsUrl, projectId]);
+  }, [pointsUrl, monoDepthUrl, projectId, scene]);
 
   // ---- cameras, objects, framing
   useEffect(() => {
@@ -304,6 +320,7 @@ export default function Viewer3D({
     st.cameraGroup.visible = layers.cameras;
     st.objectGroup.visible = layers.objects;
     st.meshGroup.visible = layers.mesh;
+    st.monoGroup.visible = layers.mono;
   }, [layers]);
 
   useEffect(() => {

@@ -26,11 +26,18 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     colmap = caps["colmap"]
     print(f"COLMAP binary    : {colmap['binary'] or 'NOT FOUND'}")
     print(f"COLMAP version   : {colmap['version'] or colmap['error']}")
+    print(f"COLMAP CUDA      : {'yes' if colmap.get('cuda') else 'no'}")
+    print(f"COLMAP dense     : {colmap.get('dense_binary') or 'no CUDA dense build (sparse only)'}")
     print(f"COLMAP GPU mode  : {'enabled' if colmap['gpu_enabled_in_atlas'] else 'disabled (CPU only)'}")
     print(f"pycolmap         : {caps['pycolmap']['version'] or 'not installed'}")
     print(f"Open3D           : {caps['open3d']['version'] or 'not installed (numpy fallback active)'}")
     print(f"OpenCV           : {caps['opencv']['version'] or 'not installed (numpy fallback active)'}")
     print(f"numpy / Pillow   : {caps['numpy']['version']} / {caps['pillow']['version']}")
+    lg = caps.get("lightglue", {})
+    print(f"ALIKED+LightGlue : {'ready' if lg.get('available') else 'unavailable'} - {lg.get('reason', '')}")
+    mono = caps.get("mono_depth", {})
+    print(f"Depth Anything V2: {'ready' if mono.get('available') else 'unavailable'} - {mono.get('reason', '')}")
+    print(f"mono-depth layer : {'allowed by ATLAS_MONO_DEPTH' if mono.get('allowed') else 'disabled (ATLAS_MONO_DEPTH=0)'}")
     torch = caps["torch"]
     if torch.get("present"):
         print(f"torch            : {torch.get('version')} (cuda build {torch.get('cuda_build')}, available={torch.get('cuda_available')})")

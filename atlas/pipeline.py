@@ -21,6 +21,7 @@ import numpy as np
 from . import db, storage
 from .config import get_settings
 from .geometry import densify
+from .geometry import mono_depth
 from .geometry import pointcloud as pc
 from .geometry.plyio import read_ply, write_ply
 from .geometry.scene import build_manifest
@@ -273,8 +274,8 @@ def run_reconstruction_job(ctx: JobContext, project_id: str, run_id: str, config
         points, colors, source = model.points.astype(np.float32), model.colors, "sparse_sfm"
         _run_log(run_id, "geometry", f"dense MVS unavailable: {result.get('dense_reason', 'not run')}", "warning")
         # Sparse only. Fill out the surface SfM did prove, so the viewer is legible.
-        # This is densification, not stereo: the source stays "sparse_sfm" and the
-        # method is recorded, because no new depth is being invented here.
+        # This is densification, not stereo: the label changes to densified_sparse
+        # because the points are interpolated, never presented as photographed depth.
         if len(model.points) >= 20:
             ctx.progress("geometry", 0.89, f"densifying {len(model.points)} proven points")
             # The densifier needs the images where they were at solve time.
@@ -283,7 +284,7 @@ def run_reconstruction_job(ctx: JobContext, project_id: str, run_id: str, config
             )
             if len(dense_points) > len(points):
                 points, colors = dense_points, dense_colors
-                source = "sparse_sfm"
+                source = "densified_sparse"
                 result["densify"] = dense_notes
                 _run_log(run_id, "geometry",
                          f"densified {dense_notes.get('sparse_points', 0)} proven points to "
@@ -311,6 +312,48 @@ def run_reconstruction_job(ctx: JobContext, project_id: str, run_id: str, config
     write_ply(filtered_ply, filt_pts, filt_cols)
     blob, packed = pc.pack_for_browser(filt_pts, filt_cols, get_settings().max_frontend_points)
     (scene / "points.bin").write_bytes(blob)
+
+    # ---- monocular depth hypothesis layer (never merged into the main cloud)
+    mono = mono_depth.MonoDepthResult("disabled", "mono_depth='off'")
+    mono_rel = None
+    if getattr(config, "mono_depth", "off") != "off":
+        settings = get_settings()
+        if not settings.allow_mono_depth:
+            mono = mono_depth.MonoDepthResult("disabled", "ATLAS_MONO_DEPTH is not enabled")
+        else:
+            ctx.progress("mono_depth", 0.92, "estimating monocular depth hypothesis")
+            mono = mono_depth.build_mono_depth(
+                model,
+                result.get("images_dir") or image_dir,
+                mono_depth.MonoDepthConfig(
+                    max_views=int(config.mono_depth_max_views),
+                    points_per_view=int(config.mono_depth_points_per_view),
+                ),
+                settings=settings,
+                on_progress=lambda stage, frac, message: ctx.progress(
+                    stage, 0.92 + 0.03 * frac, message
+                ),
+            )
+            if mono.status == "ok" and len(mono.points):
+                mono_ply = scene / "mono_depth.ply"
+                write_ply(mono_ply, mono.points, mono.colours)
+                mono_rel = storage.rel_to_data_root(mono_ply)
+                mono_blob, mono_count = pc.pack_for_browser(
+                    mono.points, mono.colours, get_settings().max_frontend_points
+                )
+                (scene / "mono_depth.bin").write_bytes(mono_blob)
+                mono.report["frontend_points"] = mono_count
+                with db.session(_db()) as conn:
+                    db.insert(conn, "point_cloud_assets", {
+                        "id": db.new_id(), "run_id": run_id, "kind": "mono_depth_hypothesis",
+                        "path": mono_rel, "checksum": storage.sha256_file(mono_ply),
+                        "point_count": int(len(mono.points)), "format": "ply",
+                        "created_at": db.utcnow(),
+                    })
+            _run_log(run_id, "mono_depth",
+                     f"hypothesis layer {mono.status}: {len(mono.points)} points "
+                     f"({mono.manifest().get('fitted_views', 0)} fitted views); "
+                     f"scale relative, fitted to sfm; not georeferenced")
 
     mesh_rel = None
     mesh_ply = result.get("mesh_ply")
@@ -342,15 +385,29 @@ def run_reconstruction_job(ctx: JobContext, project_id: str, run_id: str, config
         extra={
             "run_id": run_id,
             "geometry_source": source,
+            "geometry_label": source,
             "dense_status": result.get("dense_status"),
             "dense_reason": result.get("dense_reason"),
+            "dense_report": result.get("dense_report"),
+            "matcher": result.get("matcher"),
             "pointcloud": {
                 "binary": "scene/points.bin",
                 "layout": "float32 xyz + uint8 rgb, stride 15 bytes",
                 "count": packed,
                 "ply": "scene/points.ply",
-                "method": "densified_sparse" if result.get("densify") else source,
+                "method": source,
                 "density_notes": result.get("densify"),
+            },
+            "mono_depth": {
+                **mono.manifest(),
+                "points_ply": mono_rel,
+                "points_binary": "scene/mono_depth.bin" if mono_rel else None,
+                "layer": "hypothesis_only",
+                "note": (
+                    "Depth Anything V2 Small. Relative scale fitted per view to SfM "
+                    "points; fills only regions the proven cloud did not observe. "
+                    "Never merged into the reconstruction and never georeferenced."
+                ),
             },
             "mesh_ply": mesh_rel,
             # COLMAP sees staged file names; compare in that namespace, then map
@@ -398,9 +455,12 @@ def run_reconstruction_job(ctx: JobContext, project_id: str, run_id: str, config
             "notes_json": db.dumps({
                 "engine": engine_used,
                 "matcher": result.get("matcher"),
+                "geometry_label": source,
                 "colmap_version": result.get("colmap_version"),
                 "dense_status": result.get("dense_status"),
                 "dense_reason": result.get("dense_reason"),
+                "dense_report": result.get("dense_report"),
+                "mono_depth": mono.manifest(),
                 "gpu_note": result.get("gpu_note"),
                 "outlier_points_removed": removed,
                 "voxel_size": voxel,

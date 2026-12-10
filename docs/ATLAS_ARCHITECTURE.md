@@ -12,7 +12,7 @@ design choice below follows from that.
 | Wheels may not exist for aarch64 | Open3D and pycolmap are optional; every geometry path has a NumPy fallback |
 | No Node.js on the device | the frontend is prebuilt to `frontend/dist` and served by the same Python process |
 | Unreliable power/thermals | long work is cancellable and checkpointed into SQLite, so a killed run leaves a usable record |
-| No internet at run time | nothing downloads a model at import or run time |
+| No internet at run time | no model is fetched at import; the optional `lightglue` matcher pulls its public weights once on first explicit use, then runs offline |
 
 ## 2. Process model
 

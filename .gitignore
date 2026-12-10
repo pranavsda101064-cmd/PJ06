@@ -22,3 +22,6 @@ frontend/dist/assets/*.map
 # os
 .DS_Store
 Thumbs.db
+
+# local tool binaries (COLMAP CUDA drop-in)
+tools/

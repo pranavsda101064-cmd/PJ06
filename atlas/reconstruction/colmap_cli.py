@@ -6,15 +6,15 @@ validation. The rest of ATLAS only sees the Reconstructor interface.
 """
 from __future__ import annotations
 
+import json
 import os
-import shutil
 import subprocess
-import threading
 import time
 from pathlib import Path
 from typing import Any, Iterator
 
 from ..config import get_settings
+from . import discovery
 from .base import ReconstructionConfig, ReconstructionError
 from .parsing import read_model
 
@@ -37,72 +37,95 @@ class ColmapProcessError(ReconstructionError):
 class ColmapCliReconstructor:
     name = "colmap_cli"
 
-    def __init__(self, binary: str | None = None, allow_gpu: bool | None = None):
+    def __init__(self, binary: str | None = None, allow_gpu: bool | None = None,
+                 dense_binary: str | None = None):
         settings = get_settings()
         self.binary = binary or settings.colmap_binary
+        self.dense_binary = dense_binary if dense_binary is not None else settings.colmap_dense_binary
         self.allow_gpu = settings.allow_gpu if allow_gpu is None else allow_gpu
-        self._version_cache: str | None = None
-        self._cuda_cache: bool | None = None
+        self._probe: discovery.ColmapProbe | None = None
+        self._dense_probe: discovery.ColmapProbe | None = None
+        self._probed = False
 
     # ---------------------------------------------------------------- probing
-    def _executable(self) -> str | None:
-        found = shutil.which(self.binary)
-        if found:
-            return found
-        p = Path(self.binary)
-        if p.is_file() and os.access(p, os.X_OK):
-            return str(p)
-        return None
+    def _discover(self) -> discovery.ColmapProbe:
+        if not self._probed:
+            settings = get_settings()
+            if self.binary and self.binary != settings.colmap_binary:
+                explicit = discovery.probe_colmap(self.binary)
+                self._probe = explicit if explicit.error is None else discovery.discover_colmap(settings)
+            else:
+                self._probe = discovery.discover_colmap(settings, prefer_cuda=True)
+            if self._probe is None:
+                self._probe = discovery.probe_colmap(self.binary)
+            if self.dense_binary:
+                explicit_dense = discovery.probe_colmap(self.dense_binary)
+                self._dense_probe = explicit_dense if explicit_dense.cuda else None
+            else:
+                self._dense_probe = discovery.discover_dense_colmap(settings)
+            if self._dense_probe is None and self._probe.cuda:
+                self._dense_probe = self._probe
+            self._probed = True
+        return self._probe
 
-    def _run_capture(self, args: list[str], timeout: float = 30.0) -> tuple[int, str]:
-        exe = self._executable()
-        if exe is None:
+    def _executable(self) -> str | None:
+        probe = self._discover()
+        return None if probe.error else probe.path
+
+    def _dense_executable(self) -> str | None:
+        self._discover()
+        return self._dense_probe.path if self._dense_probe is not None else None
+
+    def _run_capture(self, args: list[str], timeout: float = 30.0,
+                     exe: str | None = None) -> tuple[int, str]:
+        executable = exe or self._executable()
+        if executable is None:
             raise ColmapProcessError("probe", f"COLMAP executable not found: {self.binary}")
+        env = dict(os.environ)
+        env.setdefault("QT_QPA_PLATFORM", "offscreen")
         try:
-            proc = subprocess.run([exe, *args], capture_output=True, text=True, timeout=timeout)
+            proc = subprocess.run([executable, *args], capture_output=True, text=True,
+                                  timeout=timeout, env=env)
         except subprocess.TimeoutExpired:
             raise ColmapProcessError("probe", "COLMAP probe timed out")
         return proc.returncode, (proc.stdout or "") + (proc.stderr or "")
 
     def version(self) -> str | None:
-        if self._version_cache is None:
-            try:
-                _, out = self._run_capture(["help"], timeout=30)
-                first = out.splitlines()[0].strip() if out else ""
-                self._version_cache = first or None
-            except ColmapProcessError:
-                self._version_cache = None
-        return self._version_cache
+        return self._discover().version
 
     def has_cuda(self) -> bool:
-        """COLMAP prints 'with CUDA' / 'without CUDA' in its banner."""
-        if self._cuda_cache is None:
-            banner = self.version() or ""
-            if "with CUDA" in banner and "without CUDA" not in banner:
-                self._cuda_cache = True
-            elif "without CUDA" in banner:
-                self._cuda_cache = False
-            else:
-                self._cuda_cache = False
-        return self._cuda_cache
+        """True only when the binary's own banner says it was built with CUDA."""
+        return self._discover().cuda
+
+    def _modern_options(self) -> bool:
+        """COLMAP 4 moved extraction/matching switches out of the Sift* groups."""
+        version = self.version() or ""
+        parts = version.split()
+        if len(parts) >= 2:
+            try:
+                return int(parts[1].split(".")[0]) >= 4
+            except (IndexError, ValueError):
+                pass
+        return True
 
     def available(self) -> tuple[bool, str]:
-        exe = self._executable()
-        if exe is None:
-            return False, f"COLMAP executable not found (ATLAS_COLMAP={self.binary!r})"
-        code, out = self._run_capture(["help"], timeout=30)
-        if code != 0 and "COLMAP" not in out:
-            return False, f"COLMAP at {exe} did not respond to 'help'"
-        return True, f"{exe} :: {self.version() or 'unknown version'}"
+        probe = self._discover()
+        if probe.error or probe.path is None:
+            return False, f"COLMAP executable not found ({probe.error or self.binary!r})"
+        return True, f"{probe.path} :: {probe.version or 'unknown version'}"
 
     def dense_supported(self) -> tuple[bool, str]:
         """PatchMatch stereo needs a CUDA build of COLMAP."""
-        if not self.has_cuda():
+        probe = self._dense_executable()
+        if probe is None:
+            if self.has_cuda():
+                return True, "COLMAP CUDA build detected"
             return False, (
                 "COLMAP binary was built without CUDA: patch_match_stereo cannot run. "
-                "ATLAS will use the sparse reconstruction as scene geometry."
+                "ATLAS will use the sparse reconstruction as scene geometry. "
+                "Set ATLAS_COLMAP_DENSE or drop a CUDA build next to the interpreter."
             )
-        return True, "COLMAP CUDA build detected"
+        return True, f"COLMAP CUDA build detected at {probe}"
 
     # -------------------------------------------------------------- execution
     def _stream(
@@ -116,11 +139,12 @@ class ColmapCliReconstructor:
         timeout_s: int,
         log_path: Path,
         expect_progress_lines: int = 60,
+        exe: str | None = None,
     ) -> None:
-        exe = self._executable()
-        if exe is None:
+        executable = exe or self._executable()
+        if executable is None:
             raise ColmapProcessError(stage, f"COLMAP executable not found: {self.binary}")
-        cmd = [exe, *args]
+        cmd = [executable, *args]
         env = dict(os.environ)
         env.setdefault("QT_QPA_PLATFORM", "offscreen")
         started = time.time()
@@ -159,13 +183,13 @@ class ColmapCliReconstructor:
                     proc.kill()
                 rc = proc.wait()
             log.flush()
+            elapsed = time.time() - started
+            log.write(f"-- {stage} finished in {elapsed:.1f}s\n")
 
         if getattr(cancel, "is_set", lambda: False)() and rc != 0:
             raise ColmapProcessError(stage, "cancelled by user", "\n".join(tail[-10:]))
         if rc != 0:
             raise ColmapProcessError(stage, f"COLMAP stage failed (exit {rc})", "\n".join(tail[-20:]))
-        elapsed = time.time() - started
-        log.write(f"-- {stage} finished in {elapsed:.1f}s\n")
         on_progress(stage, base + span, f"{stage} complete in {elapsed:.1f}s")
 
     def _iter_lines(self, proc: subprocess.Popen, cancel: Any, timeout_s: int, stage: str) -> Iterator[str]:
@@ -202,12 +226,22 @@ class ColmapCliReconstructor:
         logs = work_dir / "colmap.log"
 
         use_gpu = "1" if (config.use_gpu and self.has_cuda()) else "0"
+        modern = self._modern_options()
+        extraction_group = "FeatureExtraction" if modern else "SiftExtraction"
+        matching_group = "FeatureMatching" if modern else "SiftMatching"
         gpu_note = ""
         if config.use_gpu and not self.has_cuda():
             gpu_note = "GPU requested but COLMAP build has no CUDA; running on CPU."
 
-        num_images = len([p for p in image_dir.iterdir() if p.suffix.lower() in {".jpg", ".jpeg", ".png", ".webp"}])
+        image_files = sorted(
+            p for p in image_dir.iterdir()
+            if p.is_file() and p.suffix.lower() in {".jpg", ".jpeg", ".png", ".webp"}
+        )
+        num_images = len(image_files)
         matcher = self._choose_matcher(config, num_images)
+        match_base = _STAGE_WEIGHTS["extract_features"]
+        match_span = _STAGE_WEIGHTS["match_features"]
+        sparse_base = match_base + match_span
 
         on_progress("extract_features", 0.02, f"COLMAP {self.version() or ''} :: extracting SIFT from {num_images} images {gpu_note}".strip())
         self._stream(
@@ -217,58 +251,140 @@ class ColmapCliReconstructor:
                 "--image_path", str(image_dir),
                 "--ImageReader.single_camera", "1" if config.single_camera else "0",
                 "--ImageReader.camera_model", "OPENCV",
-                "--SiftExtraction.use_gpu", use_gpu,
-                "--SiftExtraction.max_image_size", str(config.max_image_size),
+                f"--{extraction_group}.use_gpu", use_gpu,
+                f"--{extraction_group}.max_image_size", str(config.max_image_size),
+                f"--{extraction_group}.num_threads", str(config.num_threads),
                 "--SiftExtraction.max_num_features", str(config.max_num_features),
-                "--SiftExtraction.num_threads", str(config.num_threads),
             ],
-            "extract_features", on_progress, cancel, 0.0, _STAGE_WEIGHTS["extract_features"],
+            "extract_features", on_progress, cancel, 0.0, match_base,
             config.timeout_s, logs,
         )
 
-        on_progress("match_features", _STAGE_WEIGHTS["extract_features"], f"matcher={matcher}")
-        if matcher == "exhaustive":
-            match_args = [
-                "exhaustive_matcher",
-                "--database_path", str(database_path),
-                "--SiftMatching.use_gpu", use_gpu,
-                "--SiftMatching.num_threads", str(config.num_threads),
-            ]
+        stages = ["extract_features"]
+        matcher_used = matcher
+        if matcher == "lightglue":
+            from .lightglue_backend import LightGlueMatcher
+
+            plugin = LightGlueMatcher()
+            ok, reason = plugin.available()
+            if not ok:
+                raise ColmapProcessError(
+                    "match_features",
+                    f"matcher='lightglue' was requested but is unavailable: {reason}. "
+                    "Install torch+kornia (or the lightglue package) or choose matcher='auto'.",
+                )
+            on_progress("match_features", match_base, f"ALIKED + LightGlue on {num_images} images")
+            try:
+                stats = plugin.match(
+                    database_path, image_dir, [p.name for p in image_files], config,
+                    on_progress, cancel, base=match_base, span=match_span * 0.8,
+                )
+            except ReconstructionError as exc:
+                raise ColmapProcessError("match_features", f"LightGlue matching failed: {exc}", exc.tail)
+            on_progress("geometric_verification", match_base + match_span * 0.8,
+                        f"verifying {stats.get('matches', 0)} learned matches")
+            # LightGlue writes matches, not epipolar inliers. COLMAP's own
+            # verifier estimates the two-view geometry so the mapper has the
+            # same inlier masks a SIFT matcher would have produced.
+            self._stream(
+                [
+                    "geometric_verifier",
+                    "--database_path", str(database_path),
+                    *(
+                        ["--num_threads", str(config.num_threads)]
+                        if modern
+                        else [
+                            "--SiftMatching.use_gpu", use_gpu,
+                            "--SiftMatching.num_threads", str(config.num_threads),
+                        ]
+                    ),
+                ],
+                "geometric_verification", on_progress, cancel,
+                match_base + match_span * 0.8, match_span * 0.2,
+                config.timeout_s, logs,
+            )
+            matcher_used = "lightglue"
+            stages += ["lightglue_matcher", "geometric_verification"]
         else:
-            match_args = [
-                "sequential_matcher",
-                "--database_path", str(database_path),
-                "--SiftMatching.use_gpu", use_gpu,
-                "--SiftMatching.num_threads", str(config.num_threads),
-                "--SequentialMatching.overlap", "10",
-                "--SequentialMatching.loop_detection", "0",
-            ]
-        self._stream(
-            match_args,
-            "match_features", on_progress, cancel,
-            _STAGE_WEIGHTS["extract_features"], _STAGE_WEIGHTS["match_features"],
-            config.timeout_s, logs,
-        )
+            on_progress("match_features", match_base, f"matcher={matcher}")
+            if matcher == "exhaustive":
+                match_args = [
+                    "exhaustive_matcher",
+                    "--database_path", str(database_path),
+                    f"--{matching_group}.use_gpu", use_gpu,
+                    f"--{matching_group}.num_threads", str(config.num_threads),
+                ]
+            else:
+                match_args = [
+                    "sequential_matcher",
+                    "--database_path", str(database_path),
+                    f"--{matching_group}.use_gpu", use_gpu,
+                    f"--{matching_group}.num_threads", str(config.num_threads),
+                    "--SequentialMatching.overlap", "10",
+                    "--SequentialMatching.loop_detection", "0",
+                ]
+            self._stream(
+                match_args,
+                "match_features", on_progress, cancel,
+                match_base, match_span,
+                config.timeout_s, logs,
+            )
+            stages += ["match_features"]
 
-        on_progress("sparse_sfm", _STAGE_WEIGHTS["extract_features"] + _STAGE_WEIGHTS["match_features"], "incremental SfM + bundle adjustment")
-        self._stream(
-            [
-                "mapper",
-                "--database_path", str(database_path),
-                "--image_path", str(image_dir),
-                "--output_path", str(sparse_root),
-                "--Mapper.num_threads", str(config.num_threads),
-                "--Mapper.ba_global_function_tolerance", "1e-6",
-            ],
-            "sparse_sfm", on_progress, cancel,
-            _STAGE_WEIGHTS["extract_features"] + _STAGE_WEIGHTS["match_features"],
-            _STAGE_WEIGHTS["sparse_sfm"],
-            config.timeout_s, logs, expect_progress_lines=120,
-        )
+        # Mapping is not deterministic. A capture that registers 17 cameras on
+        # one draw can register 2 on the next because the seed pair changes.
+        # Run it a few times and keep the widest model instead of hoping.
+        on_progress("sparse_sfm", sparse_base, "incremental SfM + bundle adjustment")
+        attempts = max(1, int(config.mapping_attempts))
+        mapper_span = _STAGE_WEIGHTS["sparse_sfm"]
+        best_dir: Path | None = None
+        best_rank = (-1, -1.0)
+        last_tail = ""
+        for attempt in range(1, attempts + 1):
+            attempt_root = sparse_root / f"attempt{attempt}"
+            attempt_root.mkdir(parents=True, exist_ok=True)
+            base = sparse_base + mapper_span * (attempt - 1) / attempts
+            try:
+                self._stream(
+                    [
+                        "mapper",
+                        "--database_path", str(database_path),
+                        "--image_path", str(image_dir),
+                        "--output_path", str(attempt_root),
+                        "--Mapper.num_threads", str(config.num_threads),
+                        "--Mapper.ba_global_function_tolerance", "1e-6",
+                    ],
+                    "sparse_sfm", on_progress, cancel,
+                    base, mapper_span / attempts,
+                    config.timeout_s, logs, expect_progress_lines=120,
+                )
+            except ColmapProcessError as exc:
+                last_tail = exc.tail
+                on_progress("sparse_sfm", base, f"mapping attempt {attempt} failed; trying again")
+                continue
+            for candidate in self._model_candidates(attempt_root):
+                try:
+                    candidate_model = read_model(candidate)
+                except Exception:
+                    continue
+                if not candidate_model.images:
+                    continue
+                spread = _geometry_spread(candidate_model)
+                rank = (1 if spread >= 0.01 else 0, float(len(candidate_model.images)))
+                if rank > best_rank:
+                    best_dir, best_rank = candidate, rank
+            if best_rank[1] >= num_images:
+                break
+            on_progress("sparse_sfm", base + mapper_span / attempts,
+                        f"attempt {attempt}/{attempts}: {int(max(best_rank[1], 0))} of {num_images} cameras")
 
-        model_dir = self._largest_model(sparse_root)
-        if model_dir is None:
-            raise ColmapProcessError("sparse_sfm", "COLMAP produced no sparse model (mapper found no registrations)")
+        if best_dir is None:
+            raise ColmapProcessError(
+                "sparse_sfm",
+                "COLMAP produced no sparse model (mapper found no registrations)",
+                last_tail,
+            )
+        model_dir = best_dir
         model = read_model(model_dir)
         if len(model.images) < 2:
             raise ColmapProcessError(
@@ -281,14 +397,16 @@ class ColmapCliReconstructor:
             "colmap_version": self.version(),
             "sparse_dir": str(model_dir),
             "model": model,
-            "matcher": matcher,
+            "matcher": matcher_used,
             "gpu_note": gpu_note,
             "dense_status": "skipped",
             "dense_reason": "dense reconstruction disabled by configuration",
             "dense_ply": None,
+            "dense_raw_ply": None,
+            "dense_report": None,
             "mesh_ply": None,
             "log_path": str(logs),
-            "stages": ["extract_features", "match_features", "sparse_sfm"],
+            "stages": stages + ["sparse_sfm"],
         }
 
         run_dense = config.run_dense
@@ -305,7 +423,8 @@ class ColmapCliReconstructor:
 
         try:
             self._dense(
-                image_dir, model_dir, dense_root, config, on_progress, cancel, logs, result
+                image_dir, model_dir, dense_root, config, on_progress, cancel, logs, result,
+                dense_exe=self._dense_executable(),
             )
         except ColmapProcessError as exc:
             if config.run_dense == "on":
@@ -324,6 +443,7 @@ class ColmapCliReconstructor:
         cancel: Any,
         logs: Path,
         result: dict[str, Any],
+        dense_exe: str | None = None,
     ) -> None:
         base = 0.84
         dense_root.mkdir(parents=True, exist_ok=True)
@@ -338,6 +458,7 @@ class ColmapCliReconstructor:
                 "--max_image_size", str(config.dense_max_image_size),
             ],
             "undistort", on_progress, cancel, base, _DENSE_WEIGHTS["undistort"], config.timeout_s, logs,
+            exe=dense_exe,
         )
 
         on_progress("dense_stereo", base + _DENSE_WEIGHTS["undistort"], "PatchMatch stereo (CUDA)")
@@ -351,7 +472,7 @@ class ColmapCliReconstructor:
             ],
             "dense_stereo", on_progress, cancel,
             base + _DENSE_WEIGHTS["undistort"], _DENSE_WEIGHTS["dense_stereo"],
-            config.timeout_s, logs, expect_progress_lines=200,
+            config.timeout_s, logs, expect_progress_lines=200, exe=dense_exe,
         )
 
         fused = dense_root / "fused.ply"
@@ -365,13 +486,42 @@ class ColmapCliReconstructor:
                 "--output_path", str(fused),
             ],
             "dense_fuse", on_progress, cancel, 0.94, 0.04, config.timeout_s, logs,
+            exe=dense_exe,
         )
         if not fused.exists() or fused.stat().st_size == 0:
             raise ColmapProcessError("dense_fuse", "stereo_fusion produced no fused.ply")
+
+        # Dense gate. Fused points are the pixels PatchMatch survived geometric
+        # consistency; if too few survive, this is not dense MVS worth showing.
+        from ..geometry.plyio import count_ply_vertices
+
+        fused_points = count_ply_vertices(fused)
+        accepted = fused_points >= max(1, int(config.dense_min_points))
+        report = {
+            "fused_points": fused_points,
+            "min_points": int(config.dense_min_points),
+            "geometric_consistency": bool(config.geometric_consistency),
+            "max_image_size": int(config.dense_max_image_size),
+            "status": "ok" if accepted else "rejected",
+            "binary": (self._dense_executable() or self._executable() or "unknown"),
+        }
+        result["dense_report"] = report
+        (dense_root / "dense_report.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
+        if not accepted:
+            result["dense_status"] = "rejected"
+            result["dense_reason"] = (
+                f"stereo_fusion produced {fused_points:,} points, below the "
+                f"{report['min_points']:,}-point dense gate; keeping labelled sparse geometry"
+            )
+            result["dense_raw_ply"] = str(fused)
+            on_progress("dense_gate", 0.97, result["dense_reason"])
+            return
+
         result["dense_ply"] = str(fused)
         result["dense_status"] = "ok"
         result["dense_reason"] = ""
         result["stages"].append("dense")
+        on_progress("dense_gate", 0.97, f"dense MVS passed: {fused_points:,} fused stereo points")
 
         if config.mesh:
             mesh_path = dense_root / "meshed-poisson.ply"
@@ -380,6 +530,7 @@ class ColmapCliReconstructor:
                 self._stream(
                     ["poisson_mesher", "--input_path", str(fused), "--output_path", str(mesh_path)],
                     "mesh", on_progress, cancel, 0.98, 0.01, config.timeout_s, logs,
+                    exe=dense_exe,
                 )
                 if mesh_path.exists() and mesh_path.stat().st_size > 0:
                     result["mesh_ply"] = str(mesh_path)
@@ -389,13 +540,20 @@ class ColmapCliReconstructor:
 
     @staticmethod
     def _choose_matcher(config: ReconstructionConfig, num_images: int) -> str:
-        if config.matcher in ("exhaustive", "sequential"):
+        if config.matcher in ("exhaustive", "sequential", "lightglue"):
             return config.matcher
         return "exhaustive" if num_images <= config.exhaustive_limit else "sequential"
 
     @staticmethod
+    def _model_candidates(sparse_root: Path) -> list[Path]:
+        """Models can sit directly under the output dir or one level below it."""
+        if not sparse_root.exists():
+            return []
+        return sorted({p.parent for p in sparse_root.rglob("images.bin")})
+
+    @staticmethod
     def _largest_model(sparse_root: Path) -> Path | None:
-        candidates = [p for p in sparse_root.iterdir() if p.is_dir() and (p / "images.bin").exists()]
+        candidates = ColmapCliReconstructor._model_candidates(sparse_root)
         if not candidates:
             return None
         return max(candidates, key=lambda p: (p / "images.bin").stat().st_size)
@@ -425,6 +583,21 @@ class ColmapCliReconstructor:
         except Exception as exc:  # pragma: no cover
             stats["error"] = f"{type(exc).__name__}: {exc}"
         return stats
+
+
+def _geometry_spread(model: Any) -> float:
+    """Point-cloud diagonal over camera-track span; guards against collapsed solves."""
+    import numpy as np
+
+    if len(model.points) < 2 or not len(model.images):
+        return 0.0
+    points = np.asarray(model.points, dtype=np.float64)
+    centres = np.array([im.center() for im in model.images.values()], dtype=np.float64)
+    point_diagonal = float(np.linalg.norm(points.max(axis=0) - points.min(axis=0)))
+    camera_span = float(np.linalg.norm(centres.max(axis=0) - centres.min(axis=0)))
+    if camera_span <= 1e-9:
+        return 0.0
+    return point_diagonal / camera_span
 
 
 def terminate_background(proc: subprocess.Popen | None) -> None:

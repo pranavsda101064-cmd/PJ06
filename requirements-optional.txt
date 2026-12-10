@@ -1,9 +1,19 @@
 # Optional accelerators. Install ONLY after checking that an aarch64 wheel exists
 # for your Python version (scripts/audit_jetson.sh reports wheel availability).
-#   - open3d   : faster point-cloud filtering; ATLAS falls back to NumPy
-#   - pycolmap : in-process COLMAP API; the CLI adapter is used otherwise
-#   - torch    : needed only for GroundingDINO / SAM 2 perception
+#   - open3d     : faster point-cloud filtering; ATLAS falls back to NumPy
+#   - pycolmap   : in-process COLMAP API; the CLI adapter is used otherwise
+#   - torch      : needed for GroundingDINO / SAM 2 / ALIKED+LightGlue / depth
+#   - kornia     : ALIKED + LightGlue by default (matcher="lightglue")
+#   - lightglue  : alternative provider of the same ALIKED+LightGlue pair
+#   - transformers: Depth Anything V2 Small hypothesis layer
+#
+# Depth Anything weights are never downloaded by ATLAS. Place a local snapshot at
+# ATLAS_DEPTH_MODEL (default <data>/models/depth-anything-v2-small) and leave
+# ATLAS_MONO_DEPTH=0 until you have done so. The ALIKED/LightGlue checkpoint is
+# fetched once into the torch cache on the first explicit matcher="lightglue" run.
 # open3d>=0.18
 # pycolmap>=0.6
 # torch
+# kornia>=0.7
+# lightglue
 # transformers
