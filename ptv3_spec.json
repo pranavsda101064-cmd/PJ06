@@ -1,0 +1,9 @@
+{
+  "points_ply": "D:\\Hackthon\\PJ06\\data_rail\\projects\\8add6eb2-059c-4cea-a63d-273dd86aed04\\runs\\1013a374-1a07-4bb4-ab7b-7d8d23bc6e6c\\scene\\points.ply",
+  "weights": "D:\\Hackthon\\PJ06\\data\\models\\ptv3-scannet\\scannet-semseg-pt-v3m1-0-base\\model\\model_best.pth",
+  "out_labels": "D:\\Hackthon\\PJ06\\ptv3_labels.bin",
+  "out_report": "D:\\Hackthon\\PJ06\\ptv3_report.json",
+  "max_points": 200000,
+  "num_classes": 20,
+  "grid_size": 0.02
+}
