@@ -14,6 +14,7 @@ from functools import lru_cache
 from typing import Any
 
 from .config import get_settings
+from .third_party import stack_status
 
 
 def _module_version(name: str) -> str | None:
@@ -106,6 +107,7 @@ def get_capabilities() -> dict[str, Any]:
             "allowed": settings.allow_ptv3,
             "research_only": True,
         },
+        "third_party": stack_status(),
         "node": {"path": shutil.which("node")},
         "data_root": str(settings.data_root),
         "platform": {

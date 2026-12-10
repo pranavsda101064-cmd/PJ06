@@ -71,6 +71,22 @@ bash scripts/run_atlas.sh --lan
 Defaults chosen for 8 GB: one worker, 750k browser point budget, data in
 `~/atlas-data`, GPU disabled unless you set `ATLAS_ALLOW_GPU=1`.
 
+### 3.5 Official third-party stack (source only, one entry at a time)
+
+Do **not** install all six repositories at once. Inspect compatibility first,
+then acquire source in the recommended order and measure between entries:
+
+```bash
+bash scripts/setup_third_party.sh check              # preflight + status, read-only
+bash scripts/setup_third_party.sh clone --only colmap
+python -m atlas doctor                               # what is actually ready now
+# ... read third_party/colmap/README.md + LICENSE, install only what step 1 needs ...
+bash scripts/setup_third_party.sh clone --only open3d
+```
+
+Full order, licences and gates: [ATLAS_OFFICIAL_STACK.md](ATLAS_OFFICIAL_STACK.md).
+No checkpoint is ever downloaded; supply them via the `ATLAS_*` variables below.
+
 ## 4. Environment variables
 
 | Variable | Default | Purpose |
@@ -82,8 +98,11 @@ Defaults chosen for 8 GB: one worker, 750k browser point budget, data in
 | `ATLAS_MAX_FRONTEND_POINTS` | `1500000` | cap on points sent to the browser |
 | `ATLAS_MAX_UPLOAD_MB` | `2048` | per-file upload limit |
 | `ATLAS_HOST` / `ATLAS_PORT` | `127.0.0.1` / `8000` | bind address |
+| `ATLAS_THIRD_PARTY_DIR` | `./third_party` | where the six official repositories are cloned |
 | `ATLAS_GROUNDINGDINO_MODEL` | unset | local model directory for detection |
 | `ATLAS_SAM2_CHECKPOINT` | unset | local SAM 2 checkpoint |
+| `ATLAS_MAPANYTHING_CHECKPOINT` | unset | local MapAnything checkpoint (prefer the Apache one) |
+| `ATLAS_POINTCEPT_CHECKPOINT` | unset | local Pointcept/PTv3 checkpoint |
 
 ## 5. Troubleshooting
 

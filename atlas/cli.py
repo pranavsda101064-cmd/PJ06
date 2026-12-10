@@ -12,6 +12,7 @@ import sys
 from . import db
 from .capabilities import get_capabilities
 from .config import ensure_data_root, get_settings
+from .third_party import stack_root
 
 
 def cmd_doctor(args: argparse.Namespace) -> int:
@@ -47,6 +48,16 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         print("torch            : not installed (perception stages unavailable)")
     ffmpeg = caps["ffmpeg"]
     print(f"ffmpeg           : {ffmpeg['path'] or 'NOT FOUND'}")
+    print(f"third-party root : {stack_root()}")
+    for row in caps["third_party"]:
+        if row["ready"]:
+            state = "ready"
+        elif row["cloned"]:
+            state = "cloned, incomplete"
+        else:
+            state = "not cloned"
+        detail = "" if row["ready"] else f" ({'; '.join(row['missing'][:2])})"
+        print(f"  {row['order']}. {row['name']:<28s} {state}{detail}")
     return 0
 
 

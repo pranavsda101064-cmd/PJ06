@@ -22,8 +22,10 @@ The registry is seeded into the `model_registry` table and served at `/api/model
 | pycolmap | reconstruction | BSD-3-Clause | optional | in-process COLMAP; no dense MVS |
 | Open3D | geometry | MIT | optional | fast filtering; NumPy fallback exists |
 | ALIKED + LightGlue | matching | Apache-2.0 | approved (optional install) | repeatable correspondences on low-texture captures; selected by `matcher="lightglue"` |
+| MapAnything | geometry | Apache-2.0 (`-apache` checkpoint) | approved (optional) | feed-forward metric geometry shown as its own layer; runs in an isolated venv |
 | GroundingDINO tiny | detection | Apache-2.0 (verify the checkpoint card) | experimental | open-vocabulary boxes, small enough for the edge |
 | SAM 2 (tiny/small) | segmentation | Apache-2.0 (verify the checkpoint card) | experimental | box-prompted masks; operator supplies the checkpoint path |
+| Pointcept / PTv3 | semantics | CC-BY-NC-4.0 (checkpoint) / MIT (code) | experimental (research-only) | semantic labels (ScanNet-20); disabled by default and never merged |
 | Depth Anything V2 Small | depth hypothesis | Apache-2.0 (Small only; Base/Large/Giant are CC-BY-NC-4.0) | approved (optional install) | fills unobserved regions only; scale fitted to SfM, never georeferenced |
 | hLoc | matching | Apache-2.0 repo, per-checkpoint licences differ | deferred | not used; ATLAS calls ALIKED+LightGlue directly to keep the edge footprint small |
 | MASt3R | matching | CC-BY-NC-SA-4.0 | **excluded** | non-commercial |
@@ -31,6 +33,18 @@ The registry is seeded into the `model_registry` table and served at `/api/model
 | VGGT-Omega | reconstruction | as above | **excluded** | as above |
 
 Exclusions are decisions, not oversights. If a licence changes, revisit them.
+
+## 2b. The official stack
+
+The six official repositories - COLMAP, Open3D, MapAnything, Grounding DINO,
+SAM 2, Pointcept - are documented, with their fixed acquisition order and
+compatibility gates, in [ATLAS_OFFICIAL_STACK.md](ATLAS_OFFICIAL_STACK.md).
+Clone them (source only) with:
+
+```bash
+bash scripts/setup_third_party.sh check    # preflight + status, read-only
+bash scripts/setup_third_party.sh clone --only colmap
+```
 
 ## 3. Dense stereo, matching, and depth
 

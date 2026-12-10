@@ -14,6 +14,9 @@ venv/
 *.egg-info/
 .pytest_cache/
 
+# third-party source clones (acquired by scripts/setup_third_party.sh, never committed)
+third_party/
+
 # node
 node_modules/
 frontend/node_modules/
