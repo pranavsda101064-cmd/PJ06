@@ -15,6 +15,7 @@ from functools import lru_cache
 from typing import Any
 
 from .config import get_settings
+from .third_party import stack_status
 
 
 def _run(cmd: list[str], timeout: float = 20.0) -> tuple[bool, str]:
@@ -89,6 +90,7 @@ def get_capabilities() -> dict[str, Any]:
         "opencv": {"version": _module_version("cv2")},
         "ffmpeg": {"path": ffmpeg, "ffprobe": ffprobe},
         "torch": torch_info,
+        "third_party": stack_status(),
         "node": {"path": shutil.which("node")},
         "data_root": str(settings.data_root),
         "platform": {

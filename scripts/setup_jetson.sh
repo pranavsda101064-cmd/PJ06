@@ -83,6 +83,12 @@ Next steps that need YOUR approval (ATLAS will not do these itself):
   scripts/audit_jetson.sh, then:
       ~/.atlas-venv/bin/python -m pip install open3d      # faster filtering
       ~/.atlas-venv/bin/python -m pip install pycolmap    # in-process COLMAP
+
+  Official third-party stack (source only, ONE repository at a time):
+      bash scripts/setup_third_party.sh check             # preflight, read-only
+      bash scripts/setup_third_party.sh clone --only colmap
+      python -m atlas doctor                              # re-check after each entry
+      # see docs/ATLAS_OFFICIAL_STACK.md before installing anything from it
 --------------------------------------------------------------------------
 EOT
 

@@ -88,3 +88,36 @@ Numbers from the rail end-to-end run (laptop, preview preset):
 2. Do aarch64 wheels exist for pycolmap and Open3D on the device's Python? If not,
    the NumPy path and the COLMAP CLI carry everything.
 3. What is the real peak RSS at 15 W for 30-40 photographs at the `standard` preset?
+## Session 2 - Official third-party stack readiness
+
+Made the repository ready for the six official repositories of the ATLAS core
+stack, without installing any of them:
+
+- `atlas/third_party.py` - the manifest (COLMAP, Open3D, MapAnything,
+  Grounding DINO, SAM 2, Pointcept) in fixed download order, with a read-only
+  status probe: clone state, importable module, binary on PATH, checkpoint env
+  var. It never downloads, clones or imports a third-party model.
+- `scripts/setup_third_party.sh` - preflight (JetPack/L4T, nvcc, torch, RAM,
+  disk, git, network) plus `clone` mode with `--only <key>` and `--depth`.
+  Source only: no pip, no checkpoints, no system changes. Verified with
+  `bash -n` and executed in `check` mode on the laptop.
+- `atlas/capabilities.py` / `python -m atlas doctor` now report the stack as
+  `ready` / `cloned, incomplete` / `not cloned` with the concrete missing step.
+- Model registry: added MapAnything and Pointcept, and changed seeding to
+  insert rows that are missing by name, so an existing database gains them at
+  the next startup instead of staying frozen at first run.
+- Docs: `docs/ATLAS_OFFICIAL_STACK.md` (order, gates, checkpoint env vars,
+  licence reminders), registry, setup guide, requirements and README updated.
+
+Licence checks done from the upstream LICENSE files, not from memory: Pointcept
+is MIT; MapAnything code is Apache-2.0 with two checkpoints - `facebook/
+map-anything-apache` (Apache-2.0, the one for commercial work) and `facebook/
+map-anything` (CC-BY-NC-4.0). MASt3R, VGGT and VGGT-Omega stay excluded.
+
+| Check | Result |
+|---|---|
+| `python -m pytest` | 58 passed |
+| `npx tsc -b` (frontend) | clean |
+| `python -m atlas doctor` | reports all six entries as not cloned, with the exact clone command |
+| `_seed_registry()` twice | 11 rows, no duplicates |
+| On the Jetson | not yet run: `bash scripts/setup_third_party.sh check` is the device gate |

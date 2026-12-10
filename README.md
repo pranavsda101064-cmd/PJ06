@@ -35,13 +35,36 @@ check digit.
 
 See [docs/ATLAS_RAILWAY_INSPECTION.md](docs/ATLAS_RAILWAY_INSPECTION.md).
 
+## Official third-party stack
+
+Six public repositories, acquired in a fixed order into `third_party/`, one at a
+time, after a compatibility inspection - never installed all at once:
+
+1. [COLMAP](https://github.com/colmap/colmap) - core SfM/MVS reconstruction
+2. [Open3D](https://github.com/isl-org/Open3D) - geometry processing (optional)
+3. [MapAnything](https://github.com/facebookresearch/map-anything) - alternative metric reconstruction (Apache checkpoint)
+4. [Grounding DINO](https://github.com/IDEA-Research/GroundingDINO) - open-set detection
+5. [SAM 2](https://github.com/facebookresearch/sam2) - image segmentation
+6. [Pointcept](https://github.com/Pointcept/Pointcept) - point-cloud semantics (PTv3)
+
+```bash
+bash scripts/setup_third_party.sh check    # preflight: JetPack, CUDA, PyTorch, RAM, disk (read-only)
+bash scripts/setup_third_party.sh clone --only colmap
+python -m atlas doctor                     # what is actually ready
+```
+
+Nothing is installed or downloaded by ATLAS itself: no `pip`, no checkpoints, no
+system changes. Licences are per-checkpoint - see
+[docs/ATLAS_OFFICIAL_STACK.md](docs/ATLAS_OFFICIAL_STACK.md) before any
+commercial use.
+
 ## Layout
 
     atlas/      Python package - API, pipeline, vision, reconstruction, geometry, perception
     frontend/   React + TypeScript + Three.js; build once, ship frontend/dist
-    scripts/    audit (read-only), setup, run, benchmark
+    scripts/    audit (read-only), setup, third-party acquisition, run, benchmark
     docs/       specification, architecture, schema, coordinates, validation, plan
-    tests/      pytest suite (19 tests)
+    tests/      pytest suite (50 tests)
 
 ## Documentation
 
@@ -51,6 +74,7 @@ See [docs/ATLAS_RAILWAY_INSPECTION.md](docs/ATLAS_RAILWAY_INSPECTION.md).
 | [Architecture](docs/ATLAS_ARCHITECTURE.md) | process model, modules, failure behaviour |
 | [Pipeline](docs/ATLAS_RECONSTRUCTION_PIPELINE.md) | stages, presets, degradation |
 | [Model registry](docs/ATLAS_MODEL_REGISTRY.md) | licences, status, exclusions |
+| [Official stack](docs/ATLAS_OFFICIAL_STACK.md) | six repositories, order, compatibility gates |
 | [Data schema](docs/ATLAS_DATA_SCHEMA.md) | files, tables, binary layout |
 | [Coordinate systems](docs/ATLAS_COORDINATE_SYSTEMS.md) | every frame and transform |
 | [Validation](docs/ATLAS_VALIDATION_PLAN.md) | what is proven, what is not |

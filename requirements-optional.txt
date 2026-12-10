@@ -7,3 +7,13 @@
 # pycolmap>=0.6
 # torch
 # transformers
+#
+# The official third-party stack (COLMAP, Open3D, MapAnything, Grounding DINO,
+# SAM 2, Pointcept) is acquired as SOURCE, in a fixed order, one entry at a
+# time - never all at once. See docs/ATLAS_OFFICIAL_STACK.md:
+#   bash scripts/setup_third_party.sh check              # preflight, read-only
+#   bash scripts/setup_third_party.sh clone --only colmap
+# MapAnything / Pointcept / Grounding DINO / SAM 2 each have their own build
+# requirements (torch, pointops, FlashAttention); install them individually and
+# re-run scripts/audit_jetson.sh between entries. Checkpoints are supplied by
+# you via ATLAS_* environment variables - never downloaded by ATLAS.

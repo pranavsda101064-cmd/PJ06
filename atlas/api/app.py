@@ -416,11 +416,18 @@ DEFAULT_REGISTRY = [
      "BSD-3-Clause", "approved", "system binary", "Primary SfM + MVS engine. Verified at runtime via 'colmap help'."),
     ("open3d", "geometry", "https://github.com/isl-org/Open3D", "n/a (library)",
      "MIT", "approved", "optional", "Optional fast path for point-cloud filtering; NumPy fallback implemented."),
+    ("map_anything", "reconstruction", "https://github.com/facebookresearch/map-anything",
+     "facebook/map-anything-apache (Apache) | facebook/map-anything (CC-BY-NC-4.0)",
+     "Apache-2.0 (code); checkpoint licences differ", "research-only", "not installed",
+     "Alternative feed-forward metric reconstruction. Apache checkpoint only for commercial work; never auto-downloaded."),
     ("grounding_dino_tiny", "detection", "https://github.com/IDEA-Research/GroundingDINO",
      "IDEA-Research/grounding-dino-tiny", "Apache-2.0 (verify checkpoint card before use)",
      "experimental", "not installed", "Open-vocabulary boxes. Never auto-downloaded."),
     ("sam2", "segmentation", "https://github.com/facebookresearch/sam2", "sam2.1_hiera_t (operator supplied)",
      "Apache-2.0 (verify checkpoint)", "experimental", "not installed", "Box-prompted masks. Never auto-downloaded."),
+    ("pointcept", "point-cloud semantics", "https://github.com/Pointcept/Pointcept", "n/a (operator supplied)",
+     "MIT", "deferred", "not installed",
+     "Point-cloud perception incl. Point Transformer V3; own CUDA build (pointops/FlashAttention) and on-device benchmark required."),
     ("depth_anything_v2_small", "depth cue", "https://github.com/DepthAnything/Depth-Anything-V2",
      "depth-anything-v2-small", "Apache-2.0 (Small only; Base/Large/Giant are CC-BY-NC-4.0)",
      "research-only", "not installed", "Optional depth hypothesis; not a metric source."),
@@ -439,10 +446,10 @@ DEFAULT_REGISTRY = [
 
 def _seed_registry() -> None:
     with db.session(_db()) as conn:
-        existing = (db.query_one(conn, "SELECT COUNT(*) AS c FROM model_registry") or {"c": 0})["c"]
-        if existing:
-            return
+        present = {r["name"] for r in db.query_all(conn, "SELECT name FROM model_registry")}
         for name, role, repo, ckpt, licence, status, version, notes in DEFAULT_REGISTRY:
+            if name in present:
+                continue
             db.insert(conn, "model_registry", {
                 "id": db.new_id(), "name": name, "role": role, "repository": repo,
                 "checkpoint": ckpt, "licence": licence, "status": status,
