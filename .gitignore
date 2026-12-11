@@ -44,3 +44,9 @@ docs/_gs_smoke_cuda/
 docs/_gs_smoke_cuda2/
 
 
+
+# local build/run artifacts
+frontend/tsconfig.tsbuildinfo
+ma_out.ply
+ma_report.json
+

@@ -161,7 +161,7 @@ def main() -> None:
 
     from PIL import Image
 
-    rgb_list, intr_list, pose_list, names = [], [], [], []
+    rgb_list, intr_list, pose_list, names, valid_sizes = [], [], [], [], []
     for entry in entries:
         path = images_dir / entry["name"]
         with Image.open(path) as handle:
@@ -173,6 +173,7 @@ def main() -> None:
                     (max(1, round(width * scale)), max(1, round(height * scale))),
                     Image.LANCZOS,
                 )
+            unpadded_wh = (image.width, image.height)
             # The DINOv2 encoder asserts that both edges divide by its 14-pixel
             # patch size, so pad on the right and bottom. Padding leaves the
             # principal point untouched, so the intrinsics stay valid.
@@ -183,7 +184,7 @@ def main() -> None:
                 padded.paste(image, (0, 0))
                 image = padded
             rgb = np.asarray(image, dtype=np.float32)
-        resize = rgb.shape[1] / float(width)
+        resize = unpadded_wh[0] / float(width)
         k = np.array(entry["intrinsics"], dtype=np.float64).copy()
         k[0, :] *= resize
         k[1, :] *= resize
@@ -191,6 +192,7 @@ def main() -> None:
         intr_list.append(k)
         pose_list.append(np.array(entry["pose_c2w"], dtype=np.float64))
         names.append(entry["name"])
+        valid_sizes.append(unpadded_wh)
 
     # bf16 on purpose. The full checkpoint is 1.23B parameters: fp32 needs 4.9 GB
     # of weights alone, which does not fit the 4 GB laptop GPU it was validated
@@ -317,25 +319,33 @@ def main() -> None:
     all_points, all_colours = [], []
     per_view = []
     predicted_centres = []
-    for pred, rgb, name in zip(predictions, rgb_list, names):
+    predicted_poses = []
+    for pred, rgb, name, (uw, uh) in zip(predictions, rgb_list, names, valid_sizes):
         pts = pred["pts3d"]
         if pts.dim() == 4:
             pts = pts[0]
         pts = pts.detach().float().cpu().numpy().reshape(-1, 3)
         height, width = rgb.shape[0], rgb.shape[1]
-        mask_np = None
+        # Exclude right/bottom patch-size padding pixels.
+        ys_grid, xs_grid = np.mgrid[0:height, 0:width]
+        valid_mask = ((xs_grid < uw) & (ys_grid < uh)).reshape(-1)
         if "mask" in pred:
-            mask = pred["mask"]
-            if mask.dim() == 4:
-                mask = mask[0, 0]
-            mask_np = mask.detach().cpu().numpy().reshape(-1).astype(bool)
-        if mask_np is not None and mask_np.shape[0] == height * width:
-            pts = pts[mask_np]
-            flat_rgb = rgb.reshape(-1, 3)[mask_np]
-        else:
-            flat_rgb = rgb.reshape(-1, 3)
-            if len(pts) != len(flat_rgb):
-                continue
+            mask_arr = np.squeeze(pred["mask"].detach().cpu().numpy())
+            if mask_arr.shape == (height, width):
+                valid_mask &= mask_arr.reshape(-1).astype(bool)
+            elif mask_arr.size == height * width:
+                valid_mask &= mask_arr.reshape(-1).astype(bool)
+        # MapAnything zeroes out masked pixels in pts3d; drop any origin zeros too.
+        valid_mask &= np.isfinite(pts).all(axis=1) & (np.linalg.norm(pts, axis=1) > 1e-6)
+        if "conf" in pred and valid_mask.any():
+            conf_arr = pred["conf"].detach().float().cpu().numpy().reshape(-1)
+            if conf_arr.shape[0] == height * width:
+                thresh = float(np.percentile(conf_arr[valid_mask], 15))
+                valid_mask &= conf_arr >= thresh
+        pts = pts[valid_mask]
+        flat_rgb = rgb.reshape(-1, 3)[valid_mask]
+        if len(pts) == 0:
+            continue
         all_points.append(pts)
         all_colours.append(flat_rgb.astype(np.uint8))
         per_view.append({"name": name, "points": int(len(pts))})
@@ -343,6 +353,9 @@ def main() -> None:
         if centre is not None:
             centre = centre.detach().float().cpu().numpy().reshape(-1, 3)
             predicted_centres.append(centre[0])
+        cam_pose = pred.get("camera_poses")
+        if cam_pose is not None:
+            predicted_poses.append(cam_pose[0].detach().float().cpu().numpy())
 
     if not all_points:
         _fail(5, "MapAnything produced no masked geometry")
@@ -355,20 +368,43 @@ def main() -> None:
     stride = max(1, int(np.ceil(len(points) / float(spec.get("max_points", 400000)))))
     points, colours = points[::stride], colours[::stride]
 
-    # Put the prediction into the solved COLMAP frame. Without this the layer
-    # would sit in an arbitrary pose next to the real cloud and look like noise.
+    # Put the prediction into the solved COLMAP frame. When camera centres are
+    # nearly collinear (e.g. walking straight along a wall/wagon), Umeyama on
+    # centres alone leaves roll around the track ambiguous; adding orientation
+    # anchors (forward + up) locks all 3 rotation axes cleanly.
     alignment = {"status": "skipped", "reason": "no target camera centres supplied"}
     targets = np.asarray(
         [np.asarray(v["pose_c2w"], dtype=np.float64)[:3, 3] for v in entries], dtype=np.float64
     )
-    if len(predicted_centres) == len(targets) and len(targets) >= 3:
+    if len(predicted_centres) == len(targets) and len(targets) >= 2:
         source = np.asarray(predicted_centres, dtype=np.float64)
         targets_extent = float(np.linalg.norm(targets.max(axis=0) - targets.min(axis=0)))
-        scale, rot, trans, residual = _umeyama(source, targets)
+        if len(predicted_poses) == len(entries):
+            source_extent = max(float(np.linalg.norm(source.max(axis=0) - source.min(axis=0))), 1e-6)
+            target_scale_est = max(targets_extent, 1e-6)
+            src_anchors, dst_anchors = [], []
+            for sp, ent in zip(predicted_poses, entries):
+                tp = np.asarray(ent["pose_c2w"], dtype=np.float64)
+                sc, sr = sp[:3, 3].astype(np.float64), sp[:3, :3].astype(np.float64)
+                tc, tr = tp[:3, 3], tp[:3, :3]
+                src_anchors.extend([sc, sc + 0.2 * source_extent * sr[:, 2], sc - 0.2 * source_extent * sr[:, 1]])
+                dst_anchors.extend([tc, tc + 0.2 * target_scale_est * tr[:, 2], tc - 0.2 * target_scale_est * tr[:, 1]])
+            _, rot, _, _ = _umeyama(np.asarray(src_anchors), np.asarray(dst_anchors))
+            # Fit scale and translation strictly on camera centres with fixed rot.
+            rot_src = source @ rot.T
+            mu_rs = rot_src.mean(axis=0)
+            mu_t = targets.mean(axis=0)
+            var_rs = float(((rot_src - mu_rs) ** 2).sum())
+            scale = float(((targets - mu_t) * (rot_src - mu_rs)).sum() / var_rs) if var_rs > 1e-9 else (target_scale_est / source_extent)
+            scale = max(scale, 1e-4)
+            trans = mu_t - scale * mu_rs
+            residual = float(np.sqrt((((rot_src * scale + trans) - targets) ** 2).sum(axis=1).mean()))
+        else:
+            scale, rot, trans, residual = _umeyama(source, targets)
         points = (points.astype(np.float64) * scale) @ rot.T + trans
         alignment = {
             "status": "ok",
-            "method": "umeyama_on_camera_centres",
+            "method": "umeyama_pose_anchored" if len(predicted_poses) == len(entries) else "umeyama_on_camera_centres",
             "scale": float(scale),
             "rms_residual": float(residual),
             # A residual in reconstruction units means nothing on its own: the
