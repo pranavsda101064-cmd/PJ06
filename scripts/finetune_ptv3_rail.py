@@ -36,6 +36,25 @@ def load_ply_xyz_rgb(path: Path):
     if rgb.max()>1.5: rgb = rgb/255.0
     return xyz, rgb
 
+def load_laz_xyz_rgb_labels(path: Path):
+    import laspy
+    las = laspy.read(str(path))
+    xyz = np.stack([np.asarray(las.x), np.asarray(las.y), np.asarray(las.z)], axis=1).astype(np.float32)
+    rgb = None
+    names = list(las.point_format.dimension_names)
+    if all(c in names for c in ('red','green','blue')):
+        rgb = np.stack([np.asarray(las.red), np.asarray(las.green), np.asarray(las.blue)], axis=1).astype(np.float32)
+        if rgb.max() > 255.5: rgb = rgb / 65535.0
+        elif rgb.max() > 1.5: rgb = rgb / 255.0
+    if rgb is None:
+        rgb = np.zeros_like(xyz)
+    label_name = next((n for n in ['classification','label','semantic','class'] if n in names), None)
+    if label_name is None:
+        y = np.zeros((len(xyz),), dtype=np.int64)
+    else:
+        y = np.asarray(getattr(las, label_name)).reshape(-1).astype(np.int64)
+    return xyz, rgb.astype(np.float32), y
+
 def load_labels(path: Path, n: int):
     s=path.suffix.lower()
     if s=='.npy': y=np.load(path).reshape(-1)
@@ -67,6 +86,14 @@ def load_labels(path: Path, n: int):
         y2=np.zeros((n,),dtype=np.int64); m=min(n,len(y)); y2[:m]=y[:m]; y=y2
     return y.astype(np.int64)
 
+def load_points_and_labels(points_path: Path, labels_path: Path, n_hint: int | None = None):
+    if points_path.suffix.lower() == '.laz':
+        xyz,rgb,y = load_laz_xyz_rgb_labels(points_path)
+        return xyz, rgb, y
+    xyz,rgb = load_ply_xyz_rgb(points_path)
+    y = load_labels(labels_path, len(xyz))
+    return xyz, rgb, y
+
 def sample_points(xyz,rgb,y,max_points,seed=0):
     n=len(xyz)
     if n<=max_points: return xyz,rgb,y
@@ -75,25 +102,28 @@ def sample_points(xyz,rgb,y,max_points,seed=0):
     return xyz[idx],rgb[idx],y[idx]
 
 class RailPCDataset:
-    def __init__(self, items, classes, max_points=16000, augment=False):
+    def __init__(self, items, classes, max_points=16000, augment=False, label_map=None):
         self.items=items; self.classes=classes; self.max_points=max_points; self.augment=augment
+        self.label_map = {int(k):int(v) for k,v in (label_map or {}).items()}
     def __len__(self): return len(self.items)
     def __getitem__(self,i):
         it=self.items[i]
-        xyz,rgb=load_ply_xyz_rgb(Path(it['points']))
-        y=load_labels(Path(it['labels']), len(xyz))
+        ppath=Path(it['points'])
+        lpath=Path(it.get('labels') or it['points'])
+        xyz,rgb,y = load_points_and_labels(ppath, lpath)
         xyz,rgb,y=sample_points(xyz,rgb,y,self.max_points,seed=random.randint(0,10**9))
-        # normalize
+        if self.label_map:
+            y=np.vectorize(lambda v: self.label_map.get(int(v), 0))(y).astype(np.int64)
+        y = np.where((y>=0)&(y<len(self.classes)), y, 0).astype(np.int64)
         coord=xyz - xyz.mean(axis=0,keepdims=True)
         scale = np.linalg.norm(coord,axis=1).max() or 1.0
         coord = (coord/scale).astype(np.float32)
         feat = np.concatenate([coord.astype(np.float32), rgb.astype(np.float32)], axis=1)
         if self.augment:
-            # random z rotation
             a=random.random()*2*math.pi; c,s=math.cos(a),math.sin(a)
             R=np.array([[c,-s,0],[s,c,0],[0,0,1]],dtype=np.float32)
             coord=(coord@R.T).astype(np.float32); feat[:,:3]=coord
-        return coord.astype(np.float32), feat.astype(np.float32), y.astype(np.int64), it.get('name',Path(it['points']).name)
+        return coord.astype(np.float32), feat.astype(np.float32), y.astype(np.int64), it.get('name',ppath.name)
 
 def collate(batch):
     coords,feats,labels,names=[],[],[],[]
@@ -141,6 +171,8 @@ def main():
     ap.add_argument('--num-classes', type=int, default=None)
     ap.add_argument('--base-weights', type=Path, default=Path('data/models/ptv3-scannet/model/model_best.pth'))
     ap.add_argument('--device', default='cuda')
+    ap.add_argument('--max-train', type=int, default=0)
+    ap.add_argument('--max-val', type=int, default=0)
     args=ap.parse_args()
     import torch
     import point_transformer_v3 as ptv3
@@ -153,8 +185,11 @@ def main():
     random.shuffle(train_items)
     if not val_items and len(train_items)>4:
         n=max(1,int(len(train_items)*0.15)); val_items=train_items[:n]; train_items=train_items[n:]
-    train_ds=RailPCDataset(train_items,classes,max_points=args.max_points,augment=True)
-    val_ds=RailPCDataset(val_items,classes,max_points=args.max_points,augment=False)
+    if args.max_train>0: train_items=train_items[:args.max_train]
+    if args.max_val>0: val_items=val_items[:args.max_val]
+    label_map = man.get('label_map') or {}
+    train_ds=RailPCDataset(train_items,classes,max_points=args.max_points,augment=True,label_map=label_map)
+    val_ds=RailPCDataset(val_items,classes,max_points=args.max_points,augment=False,label_map=label_map)
     train_loader=torch.utils.data.DataLoader(train_ds,batch_size=args.batch_size,shuffle=True,collate_fn=collate)
     val_loader=torch.utils.data.DataLoader(val_ds,batch_size=1,shuffle=False,collate_fn=collate)
 
@@ -171,7 +206,7 @@ def main():
     head=torch.nn.Linear(config['dec_channels'][0], num_classes)
     model.to(device); head.to(device)
     opt=torch.optim.AdamW(list(model.parameters())+list(head.parameters()), lr=args.lr, weight_decay=1e-4)
-    scaler=torch.cuda.amp.GradScaler(enabled=(device=='cuda'))
+    scaler=torch.amp.GradScaler('cuda', enabled=(device=='cuda'))
 
     args.out.mkdir(parents=True, exist_ok=True)
     best={'miou':-1}
@@ -181,7 +216,7 @@ def main():
         for b in train_loader:
             opt.zero_grad(set_to_none=True)
             point={'coord':b['coord'].to(device),'feat':b['feat'].to(device),'offset':b['offset'].to(device),'grid_size':0.02}
-            with torch.cuda.amp.autocast(enabled=(device=='cuda')):
+            with torch.amp.autocast('cuda', enabled=(device=='cuda')):
                 out=model(point)
                 feat=out['feat'] if isinstance(out,dict) else out.feat
                 logits=head(feat)
@@ -215,3 +250,4 @@ def main():
 
 if __name__=='__main__':
     main()
+
