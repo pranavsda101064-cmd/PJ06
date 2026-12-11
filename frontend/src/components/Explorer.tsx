@@ -111,12 +111,13 @@ export default function Explorer({ projectId, onBack }: { projectId: string; onB
           <div className="stat"><span>Dense MVS</span><b>{scene.dense_status}</b></div>
         )}
         <div className="stat"><span>Scene v</span><b>{scene.version}</b></div>
-        {scene.pointcloud?.method === "densified_sparse" && (
-          <div className="hint small">
-            Sparse geometry filled out to {scene.points.count.toLocaleString()} points from{" "}
-            {(scene.pointcloud.density_notes?.sparse_points ?? scene.metrics.sparse_points).toLocaleString()} proven
-            points. Interpolated points are coloured from the source images; no stereo depth was invented.
+        {(scene.pointcloud?.method === "densified_sparse" || scene.pointcloud?.method === "sparse_sfm") && (
+          <div className="alert warn" style={{marginTop:8}}>
+            Sparse/interpolated geometry ({scene.pointcloud?.method}). This causes scattered pixels. Re-run with <b>Max</b> preset on GPU + enough overlapping sharp frames for dense MVS/3DGS.
           </div>
+        )}
+        {scene.gaussian_splatting?.status === "ok" && (
+          <div className="hint small">3DGS ready ({(scene.gaussian_splatting as any).gaussian_count?.toLocaleString?.() ?? (scene.gaussian_splatting as any).gaussian_count ?? (scene.gaussian_splatting.metrics as any)?.gaussians} gaussians). Switch mode to <b>Gaussian Splat</b> for photoreal appearance.</div>
         )}
         {scene.dense_report && (
           <div className="hint small">

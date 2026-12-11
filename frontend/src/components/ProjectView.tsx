@@ -15,13 +15,13 @@ export default function ProjectView({
   const [project, setProject] = useState<Project | null>(null);
   const [images, setImages] = useState<ImageRow[]>([]);
   const [job, setJob] = useState<Job | null>(null);
-  const [preset, setPreset] = useState("standard");
+  const [preset, setPreset] = useState("max");
   const [matcher, setMatcher] = useState("auto");
   const [caps, setCaps] = useState<Capabilities | null>(null);
   const [useMapAnything, setUseMapAnything] = useState(false);
   const [useMonoDepth, setUseMonoDepth] = useState(false);
   const [usePtv3, setUsePtv3] = useState(false);
-  const [use3DGS, setUse3DGS] = useState(false);
+  const [use3DGS, setUse3DGS] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [dragging, setDragging] = useState(false);
   const [prompts, setPrompts] = useState("building, door, window, tree, pole, road, vehicle");
@@ -44,6 +44,7 @@ export default function ProjectView({
         setUseMapAnything(Boolean(c?.mapanything?.available && c?.mapanything?.allowed));
         setUseMonoDepth(Boolean(c?.mono_depth?.available && c?.mono_depth?.allowed));
         setUsePtv3(Boolean(c?.ptv3?.available && c?.ptv3?.allowed));
+        setUse3DGS(Boolean(c?.gaussian_splatting?.available && c?.gaussian_splatting?.allowed));
       })
       .catch(() => undefined);
   }, [load]);
@@ -271,9 +272,10 @@ export default function ProjectView({
         <h2>2. Reconstruct</h2>
         <div className="row">
           <select className="input" value={preset} onChange={(e) => setPreset(e.target.value)}>
-            <option value="preview">Preview - fast, sparse only</option>
-            <option value="standard">Standard - balanced, dense if supported</option>
+            <option value="max">Max (Jetson/GPU) - dense MVS + 3DGS, best quality</option>
             <option value="high">High - large images, dense + mesh</option>
+            <option value="standard">Standard - balanced</option>
+            <option value="preview">Preview - fast, sparse only</option>
           </select>
           <select className="input" value={matcher} onChange={(e) => setMatcher(e.target.value)}>
             <option value="auto">Matcher: Auto (SIFT)</option>
