@@ -17,7 +17,9 @@ while($true){
 $size = if(Test-Path $zip){(Get-Item $zip).Length}else{0}
 if($size -lt $expected){ Log "STOPPED: download incomplete"; exit 1 }
 Log "verifying md5..."
-python scripts/rail_dataset_status.py --verify | Tee-Object -FilePath $log -Append
+$verify = python scripts/rail_dataset_status.py --verify | Tee-Object -FilePath $log -Append
+$verifyText = ($verify | Out-String)
+if($verifyText -notmatch '"md5_ok"\s*:\s*true'){ Log "STOPPED: md5 mismatch/corrupt download. Delete zip and restart clean."; exit 2 }
 Log "extracting..."
 python scripts/prepare_semanticrail3d.py --zip $zip --out "D:\datasets\rail\SemanticRail3D\extracted" | Tee-Object -FilePath $log -Append
 Log "inspecting..."
