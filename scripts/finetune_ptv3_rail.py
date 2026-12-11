@@ -170,7 +170,7 @@ def main():
     ap.add_argument('--lr', type=float, default=1e-4)
     ap.add_argument('--max-points', type=int, default=16000)
     ap.add_argument('--num-classes', type=int, default=None)
-    ap.add_argument('--base-weights', type=Path, default=Path('data/models/ptv3-scannet/model/model_best.pth'))
+    ap.add_argument('--base-weights', type=Path, default=Path('data/models/ptv3-scannet/scannet-semseg-pt-v3m1-0-base/model/model_best.pth'))
     ap.add_argument('--device', default='cuda')
     ap.add_argument('--max-train', type=int, default=0)
     ap.add_argument('--max-val', type=int, default=0)
@@ -251,4 +251,5 @@ def main():
 
 if __name__=='__main__':
     main()
+
 
