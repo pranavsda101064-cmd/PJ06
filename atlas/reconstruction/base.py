@@ -76,17 +76,21 @@ PRESETS: dict[str, ReconstructionConfig] = {
         run_dense="off",
         num_threads=4,
         mapping_attempts=1,
+        gaussian_splatting="off",
     ),
-    # Default: balanced, dense if the binary supports it.
+    # Balanced: dense when supported.
     "standard": ReconstructionConfig(
         preset="standard",
         max_image_size=1600,
         max_num_features=8192,
         run_dense="auto",
-        dense_max_image_size=1200,
+        dense_max_image_size=1400,
         num_threads=4,
+        gaussian_splatting="auto",
+        gs_iterations=7000,
+        gs_image_max_size=1600,
     ),
-    # Quality: larger images and dense + mesh where supported.
+    # High quality: larger images and dense + mesh where supported.
     "high": ReconstructionConfig(
         preset="high",
         max_image_size=2400,
@@ -96,6 +100,24 @@ PRESETS: dict[str, ReconstructionConfig] = {
         num_threads=6,
         mesh=True,
         mapping_attempts=4,
+        gaussian_splatting="auto",
+        gs_iterations=15000,
+        gs_image_max_size=1920,
+    ),
+    # Max quality for Jetson/GPU: full dense + 3DGS appearance reconstruction.
+    "max": ReconstructionConfig(
+        preset="max",
+        max_image_size=3200,
+        max_num_features=32768,
+        run_dense="on",
+        dense_max_image_size=2400,
+        num_threads=8,
+        mesh=False,
+        mapping_attempts=5,
+        gaussian_splatting="on",
+        gs_iterations=30000,
+        gs_max_gaussians=1000000,
+        gs_image_max_size=1920,
     ),
 }
 

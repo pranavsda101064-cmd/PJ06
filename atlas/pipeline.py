@@ -1,4 +1,4 @@
-"""End-to-end ATLAS pipeline stages.
+﻿"""End-to-end ATLAS pipeline stages.
 
 Stage order (spec section 5):
     ingest -> quality -> prepare -> features -> match -> SfM -> dense -> geometry
@@ -166,17 +166,29 @@ def run_video_job(
 
 # -------------------------------------------------------------- reconstruction
 def create_run(project_id: str, preset: str, overrides: dict[str, Any] | None = None) -> tuple[str, ReconstructionConfig]:
-    if preset not in PRESETS:
-        raise ValueError(f"unknown preset '{preset}' (choose from {sorted(PRESETS)})")
-    base = PRESETS[preset]
-    config = ReconstructionConfig(**base.__dict__)
     settings = get_settings()
+    requested = preset or 'standard'
+    if requested == 'standard' and getattr(settings, 'reconstruction_preset', 'standard') != 'standard':
+        requested = settings.reconstruction_preset
+    if requested not in PRESETS:
+        raise ValueError(f"unknown preset '{requested}' (choose from {sorted(PRESETS)})")
+    base = PRESETS[requested]
+    config = ReconstructionConfig(**base.__dict__)
     config.use_gpu = settings.allow_gpu
+    # enable optional layers when system allows and preset didn't force off
+    if config.mono_depth == "off" and settings.allow_mono_depth:
+        config.mono_depth = "auto"
+    if config.mapanything == "off" and settings.allow_mapanything:
+        config.mapanything = "auto"
+    if config.ptv3 == "off" and settings.allow_ptv3:
+        config.ptv3 = "auto"
+    if config.gaussian_splatting == "off" and settings.allow_3dgs:
+        config.gaussian_splatting = "auto"
     for key, value in (overrides or {}).items():
         if not hasattr(config, key):
             raise ValueError(f"unknown config field '{key}'")
         setattr(config, key, value)
-
+    preset = requested
     run_id = db.new_id()
     with db.session(_db()) as conn:
         db.insert(conn, "reconstruction_runs", {
@@ -556,11 +568,18 @@ def run_reconstruction_job(ctx: JobContext, project_id: str, run_id: str, config
     # Measured against where the cameras stood, that is a failed solve, not a scene.
     spread = densify.spread_ratio(model.points, [im.center() for im in model.images.values()])
     collapsed = registered > 1 and spread < MIN_SPREAD_RATIO
+    has_gs = isinstance(gaussian, dict) and gaussian.get('status') == 'ok' and int(gaussian.get('gaussian_count') or 0) > 0
+    dense_poor = bool(is_measured_dense) and dense_published < 500
     valid = (
         registered >= MIN_REGISTERED_IMAGES
         and sparse_points >= MIN_SPARSE_POINTS
         and not collapsed
+        and (not dense_poor)
     )
+    if not valid and collapsed:
+        _run_log(run_id, "geometry", f"invalid: geometry collapsed (spread_ratio={spread:.6f}); keep captures with overlap/parallax", "warning")
+    if has_gs and not is_measured_dense:
+        _run_log(run_id, "gaussian_splatting", "3DGS available as appearance layer; geometry is still sparse/densified (not measured dense)", "warning")
     duration = time.time() - started
 
     # ---- manifest
@@ -574,10 +593,14 @@ def run_reconstruction_job(ctx: JobContext, project_id: str, run_id: str, config
             "valid": bool(valid),
             "geometry_source": source,
             "geometry_label": source,
+            "point_source": str(source),
+            "is_measured_dense": is_measured_dense,
+            "is_interpolated_fallback": str(source) == "densified_sparse",
             "dense_status": result.get("dense_status"),
             "dense_reason": result.get("dense_reason"),
             "dense_report": result.get("dense_report"),
             "matcher": result.get("matcher"),
+            "warnings": result.get("warnings", []) + (["geometry collapsed: spread_ratio too small"] if collapsed else []) + (["dense_mvs produced too few points"] if dense_poor else []) + (["appearance-only 3DGS available; geometry is not dense-measured"] if (has_gs and not is_measured_dense) else []),
             "pointcloud": {
                 "binary": "scene/points.bin",
                 "layout": "float32 xyz + uint8 rgb, stride 15 bytes",
@@ -875,3 +898,4 @@ def start_perception_job(project_id: str, run_id: str, prompts: list[str], max_i
     ctx = job_runner.create_job(project_id, "perception", run_id=run_id)
     job_runner.submit(ctx, lambda c: run_perception_job(c, project_id, run_id, prompts, max_images))
     return ctx.job_id
+

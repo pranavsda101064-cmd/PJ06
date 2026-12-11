@@ -59,6 +59,7 @@ class Settings:
     max_upload_mb: int
     max_frontend_points: int
     worker_threads: int
+    reconstruction_preset: str
 
     @property
     def db_path(self) -> Path:
@@ -105,7 +106,7 @@ def get_settings() -> Settings:
         colmap_dense_binary=os.environ.get("ATLAS_COLMAP_DENSE", ""),
         models_dir=models_dir,
         depth_model=depth_model,
-        allow_gpu=_bool("ATLAS_ALLOW_GPU", False),
+        allow_gpu=_bool("ATLAS_ALLOW_GPU", True),
         allow_mono_depth=_bool("ATLAS_MONO_DEPTH", False),
         allow_mapanything=_bool("ATLAS_MAPANYTHING", False),
         mapanything_python=venv_python,
@@ -113,13 +114,14 @@ def get_settings() -> Settings:
         allow_ptv3=_bool("ATLAS_PTV3", False),
         ptv3_python=ptv3_python,
         ptv3_weights=ptv3_weights,
-        allow_3dgs=_bool("ATLAS_3DGS", False),
+        allow_3dgs=_bool("ATLAS_3DGS", True),
         gsplat_python=os.environ.get("ATLAS_GSPLAT_PY", os.environ.get("ATLAS_PYTHON", "")),
         host=os.environ.get("ATLAS_HOST", "127.0.0.1"),
         port=int(os.environ.get("ATLAS_PORT", "8000")),
         max_upload_mb=int(os.environ.get("ATLAS_MAX_UPLOAD_MB", "512")),
         max_frontend_points=int(os.environ.get("ATLAS_MAX_FRONTEND_POINTS", "1500000")),
         worker_threads=int(os.environ.get("ATLAS_WORKERS", "1")),
+        reconstruction_preset=os.environ.get("ATLAS_RECON_PRESET", "max"),
     )
 
 
