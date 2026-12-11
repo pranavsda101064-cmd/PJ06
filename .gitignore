@@ -28,3 +28,12 @@ Thumbs.db
 
 # local tool binaries (COLMAP CUDA drop-in)
 tools/
+
+# local datasets/caches (never committed)
+D:/datasets/
+*.pt
+*.ckpt
+*.safetensors
+*.onnx
+wandb/
+
