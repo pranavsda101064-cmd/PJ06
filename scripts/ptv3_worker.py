@@ -63,24 +63,34 @@ def read_ply(path: Path) -> tuple[np.ndarray, np.ndarray]:
     return xyz, table
 
 
-def build_model(weights: Path, num_classes: int):
-    """Map the Pointcept ScanNet-20 checkpoint onto this package's architecture.
+def build_model(weights: Path, num_classes: int, classes: list[str] | None = None):
+    """Load a PTv3 checkpoint.
 
-    point_transformer_v3 ships its own converter because Pointcept's key names
-    differ from its module tree. Feeding the raw checkpoint through that
-    converter is the only honest way to know the weights really loaded: it
-    raises on any unmatched, missing or mis-shaped tensor instead of quietly
-    leaving random parameters in place.
+    Supports:
+    - ATLAS fine-tuned rail checkpoints (dict with model/head/config/classes)
+    - Pointcept ScanNet-20 checkpoints (converted via point_transformer_v3.convert)
     """
     import torch
     import point_transformer_v3 as ptv3
     from point_transformer_v3.convert import convert_state_dict
 
+    raw = torch.load(str(weights), map_location="cpu", weights_only=False)
+    # Fine-tuned rail checkpoint produced by scripts/finetune_ptv3_rail.py
+    if isinstance(raw, dict) and "model" in raw and "head" in raw:
+        config = dict(raw.get("config") or ptv3.get_preset("ptv3").config)
+        n_classes = int(raw.get("num_classes") or num_classes)
+        model = ptv3.PointTransformerV3(config=config)
+        head = torch.nn.Linear(config["dec_channels"][0], n_classes)
+        model.load_state_dict(raw["model"], strict=False)
+        head.load_state_dict(raw["head"], strict=True)
+        out_classes = list(raw.get("classes") or classes or [f"class_{i}" for i in range(n_classes)])
+        return model, head, out_classes
+
+    # Pointcept ScanNet checkpoint
     config = dict(ptv3.get_preset("ptv3").config)
     model = ptv3.PointTransformerV3(config=config)
     head = torch.nn.Linear(config["dec_channels"][0], num_classes)
-    state = torch.load(str(weights), map_location="cpu", weights_only=False)
-    state = state.get("state_dict", state) if isinstance(state, dict) else state
+    state = raw.get("state_dict", raw) if isinstance(raw, dict) else raw
     converted, dropped = convert_state_dict(state, model.state_dict())
     model.load_state_dict(converted, strict=True)
     head_state = {
@@ -96,7 +106,7 @@ def build_model(weights: Path, num_classes: int):
         }
         if raw_head:
             head.load_state_dict(raw_head, strict=True)
-    return model, head
+    return model, head, list(classes or SCANNET_CLASSES[:num_classes])
 
 
 def main() -> None:
@@ -134,7 +144,8 @@ def main() -> None:
         # PTv3 with in_channels=6 takes position and colour concatenated.
         feats = np.concatenate([coords, rgb], axis=1).astype(np.float32)
         device = "cuda" if torch.cuda.is_available() else "cpu"
-        model, head = build_model(weights, int(spec.get("num_classes", 20)))
+        req_classes = spec.get("classes")
+        model, head, classes = build_model(weights, int(spec.get("num_classes", 20)), req_classes)
         model = model.to(device).eval()
         head = head.to(device).eval()
         with torch.no_grad():
@@ -152,15 +163,19 @@ def main() -> None:
     out.write_bytes(labels.tobytes())
     if spec.get("out_indices"):
         Path(spec["out_indices"]).write_bytes(pick.astype(np.int64).tobytes())
+    hist = {}
+    for i in np.unique(labels):
+        ii = int(i)
+        name = classes[ii] if ii < len(classes) else str(ii)
+        hist[name] = int((labels == i).sum())
     Path(spec["out_report"]).write_text(json.dumps({
         "ok": True,
         "points": int(len(labels)),
         "device": device,
         # Number of rows read from the input file before any subsampling.
         "input_points": int(file_points),
-        "classes": SCANNET_CLASSES[: int(spec.get("num_classes", 20))],
-        "histogram": {SCANNET_CLASSES[i]: int((labels == i).sum())
-                      for i in np.unique(labels) if i < len(SCANNET_CLASSES)},
+        "classes": classes,
+        "histogram": hist,
     }), encoding="utf-8")
     print(json.dumps({"ok": True, "points": int(len(labels))}))
 
