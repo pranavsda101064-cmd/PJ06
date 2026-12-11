@@ -54,6 +54,25 @@ def bounds(points: np.ndarray) -> CloudStats:
     )
 
 
+def robust_bounds(points: np.ndarray, low_pct: float = 2.0, high_pct: float = 98.0) -> CloudStats:
+    """Bounds computed from central percentiles so stray points cannot skew scale."""
+    pts = np.asarray(points, dtype=np.float64)
+    if pts.size == 0:
+        return CloudStats(0, [0, 0, 0], [0, 0, 0], [0, 0, 0], 0.0)
+    if len(pts) < 10:
+        return bounds(pts)
+    lo = np.percentile(pts, low_pct, axis=0)
+    hi = np.percentile(pts, high_pct, axis=0)
+    extent = np.maximum(hi - lo, 1e-6)
+    return CloudStats(
+        count=int(pts.shape[0]),
+        bounds_min=[round(float(v), 6) for v in lo],
+        bounds_max=[round(float(v), 6) for v in hi],
+        extent=[round(float(v), 6) for v in extent],
+        diagonal=float(np.linalg.norm(extent)),
+    )
+
+
 def remove_non_finite(points: np.ndarray, colors: np.ndarray | None) -> tuple[np.ndarray, np.ndarray | None]:
     mask = np.isfinite(points).all(axis=1)
     pts = points[mask]
@@ -92,10 +111,10 @@ def voxel_downsample(points: np.ndarray, colors: np.ndarray | None, voxel_size: 
 
 def statistical_outlier_removal(points: np.ndarray, colors: np.ndarray | None,
                                 nb_neighbors: int = 16, std_ratio: float = 2.0) -> tuple[np.ndarray, np.ndarray | None, int]:
-    """Drop points whose mean neighbour distance is an outlier.
+    """Drop points whose mean k-NN distance exceeds mean + std_ratio * std.
 
-    Uses Open3D when available; otherwise a grid-density approximation that is
-    documented as an approximation (never presented as exact k-NN).
+    Uses Open3D when available; otherwise uses scipy cKDTree k-NN distances
+    (matching Open3D's algorithm without dropping valid voxelized points).
     """
     if len(points) < nb_neighbors + 1:
         return points, colors, 0
@@ -106,23 +125,19 @@ def statistical_outlier_removal(points: np.ndarray, colors: np.ndarray | None,
         keep_idx = np.asarray(keep, dtype=np.int64)
         removed = len(points) - len(keep_idx)
         cols = colors[keep_idx] if colors is not None else None
-        return np.asarray(points)[keep_idx], cols, removed
+        return np.asarray(points, dtype=np.float32)[keep_idx], cols, removed
+
+    from scipy.spatial import cKDTree
 
     pts = np.asarray(points, dtype=np.float64)
-    lo = pts.min(axis=0)
-    extent = np.maximum(pts.max(axis=0) - lo, 1e-9)
-    # cell size so that the average cell holds ~ nb_neighbors/2 points
-    target_cells = max(1.0, len(pts) / max(1.0, nb_neighbors / 2.0))
-    cell = float(np.cbrt(np.prod(extent) / target_cells))
-    cell = max(cell, 1e-9)
-    keys = np.floor((pts - lo) / cell).astype(np.int64)
-    _, inverse, counts = np.unique(keys, axis=0, return_inverse=True, return_counts=True)
-    density = counts[inverse.ravel()]
-    threshold = density.mean() - std_ratio * density.std()
-    keep_mask = density >= max(2.0, threshold)
+    k = min(nb_neighbors + 1, len(pts))
+    dists, _ = cKDTree(pts).query(pts, k=k)
+    mean_d = dists[:, 1:].mean(axis=1)
+    threshold = float(mean_d.mean() + std_ratio * mean_d.std())
+    keep_mask = mean_d <= max(threshold, 1e-9)
     removed = int((~keep_mask).sum())
     cols = colors[keep_mask] if colors is not None else None
-    return pts[keep_mask], cols, removed
+    return np.asarray(points, dtype=np.float32)[keep_mask], cols, removed
 
 
 def world_to_topdown(points: np.ndarray) -> np.ndarray:

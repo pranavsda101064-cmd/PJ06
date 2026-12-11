@@ -36,12 +36,12 @@ from ..reconstruction.parsing import SparseModel
 class DensifyConfig:
     """Density knobs. Every unit is a fraction of the scene diagonal."""
 
-    target_ratio: float = 40.0     # desired points per sparse point
-    max_points: int = 200_000
-    spacing: float = 0.0035        # spacing between interpolated points
-    on_surface: float = 0.01       # how close a rendered point must sit to proven surface
-    working_scale: int = 4
-    max_colour_views: int = 16
+    target_ratio: float = 60.0     # desired points per sparse point
+    max_points: int = 250_000
+    spacing: float = 0.002         # spacing between interpolated points
+    on_surface: float = 0.008      # how close a rendered point must sit to proven surface
+    working_scale: int = 2
+    max_colour_views: int = 20
 
 
 def _view_rays(model: SparseModel, image: ColmapImage, scale: int) -> tuple[np.ndarray, np.ndarray, int, int]:
@@ -233,7 +233,7 @@ def densify(
         cam = model.cameras.get(image.camera_id)
         if cam is None:
             continue
-        splat = _splat_depth(model, image, sparse, config.working_scale, radius_px=2.0)
+        splat = _splat_depth(model, image, sparse, config.working_scale, radius_px=1.5)
         if splat is None:
             continue
         anchor_depth, origin, width, height = splat

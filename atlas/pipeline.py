@@ -295,18 +295,39 @@ def run_reconstruction_job(ctx: JobContext, project_id: str, run_id: str, config
             else:
                 _run_log(run_id, "geometry",
                          f"densification produced fewer points than the sparse model; kept the sparse model", "warning")
+        dense_raw_ply = result.get("dense_raw_ply")
+        if dense_raw_ply and Path(dense_raw_ply).exists():
+            try:
+                raw_cloud = read_ply(Path(dense_raw_ply))
+                if len(raw_cloud.points):
+                    raw_pts, raw_cols = pc.remove_non_finite(
+                        np.asarray(raw_cloud.points, dtype=np.float32), raw_cloud.colors
+                    )
+                    if len(raw_pts):
+                        points = np.concatenate([points, raw_pts], axis=0)
+                        if colors is not None and raw_cols is not None:
+                            colors = np.concatenate([colors, raw_cols], axis=0)
+                        _run_log(run_id, "geometry", f"included {len(raw_pts)} verified stereo points below dense gate")
+            except Exception:
+                pass
 
     ctx.progress("geometry", 0.90, f"processing {len(points)} points ({source})")
     points, colors = pc.remove_non_finite(np.asarray(points, dtype=np.float32), colors)
-    # A single slipped triangulation can stretch the bounds and starve every later
-    # stage, so bound the cloud against the proven geometry first.
-    points, colors, trimmed = densify.trim_outliers(points, colors, model.points)
+    # Trim extreme stray triangulations using robust bounds so one outlier never
+    # blows up voxel sizing or camera framing.
+    if source == "dense_mvs":
+        points, colors, trimmed = densify.trim_outliers(points, colors, points, percentile=98.5)
+    else:
+        points, colors, trimmed = densify.trim_outliers(points, colors, model.points)
     if trimmed:
         _run_log(run_id, "geometry", f"dropped {trimmed} point(s) far from the proven cloud")
-    stats_raw = pc.bounds(points)
-    voxel = max(1e-6, stats_raw.diagonal / 700.0)
-    filt_pts, filt_cols = pc.voxel_downsample(points, colors, voxel)
-    filt_pts, filt_cols, removed = pc.statistical_outlier_removal(filt_pts, filt_cols, nb_neighbors=16, std_ratio=2.0)
+    stats_robust = pc.robust_bounds(points)
+    voxel = max(1e-6, stats_robust.diagonal / 1600.0)
+    if len(points) > 150_000:
+        filt_pts, filt_cols = pc.voxel_downsample(points, colors, voxel)
+    else:
+        filt_pts, filt_cols = points, colors
+    filt_pts, filt_cols, removed = pc.statistical_outlier_removal(filt_pts, filt_cols, nb_neighbors=16, std_ratio=2.5)
     ctx.raise_if_cancelled("geometry")
 
     scene = storage.scene_dir(project_id, run_id)
@@ -389,6 +410,11 @@ def run_reconstruction_job(ctx: JobContext, project_id: str, run_id: str, config
                 ),
             )
             if mapanything_layer.status == "ok" and len(mapanything_layer.points):
+                ma_pts, ma_cols = pc.remove_non_finite(mapanything_layer.points, mapanything_layer.colours)
+                ma_pts, ma_cols, _ = pc.statistical_outlier_removal(ma_pts, ma_cols, nb_neighbors=16, std_ratio=2.5)
+                if len(ma_pts):
+                    mapanything_layer.points = ma_pts
+                    mapanything_layer.colours = ma_cols if ma_cols is not None else mapanything_layer.colours[:len(ma_pts)]
                 ma_ply = scene / "mapanything.ply"
                 write_ply(ma_ply, mapanything_layer.points, mapanything_layer.colours)
                 mapanything_rel = storage.rel_to_data_root(ma_ply)
@@ -472,6 +498,46 @@ def run_reconstruction_job(ctx: JobContext, project_id: str, run_id: str, config
                 "format": "ply", "created_at": db.utcnow(),
             })
 
+    # ---- 3D Gaussian Splatting (real appearance reconstruction, optional)
+    gs_rel = None
+    gaussian = {"status": "disabled", "reason": "gaussian_splatting='off'"}
+    if getattr(config, "gaussian_splatting", "off") == "auto":
+        config.gaussian_splatting = "on" if get_settings().allow_3dgs else "off"
+    if getattr(config, "gaussian_splatting", "off") != "off":
+        settings_gs = get_settings()
+        if not settings_gs.allow_3dgs:
+            gaussian = {"status": "disabled", "reason": "ATLAS_3DGS is not enabled"}
+        else:
+            try:
+                from .reconstruction.gaussian_splatting import GaussianSplatConfig, run_gaussian_splatting
+                ctx.progress("gaussian_splatting", 0.97, "training 3D Gaussian Splatting (appearance layer)")
+                gs_out = run_gaussian_splatting(
+                    model,
+                    result.get("images_dir") or image_dir,
+                    scene / "gaussians",
+                    GaussianSplatConfig(
+                        enabled=True,
+                        iterations=int(getattr(config, "gs_iterations", 3000)),
+                        image_max_size=int(getattr(config, "gs_image_max_size", 1600)),
+                        holdout_every=int(getattr(config, "gs_holdout_every", 8)),
+                        max_gaussians=int(getattr(config, "gs_max_gaussians", 500000)),
+                    ),
+                    on_progress=lambda stage, frac, message: ctx.progress(stage, 0.97 + 0.02 * frac, message),
+                )
+                gaussian = gs_out.manifest()
+                if gs_out.ply_path and Path(gs_out.ply_path).exists():
+                    gs_rel = storage.rel_to_data_root(Path(gs_out.ply_path))
+                    try:
+                        import shutil as _shutil
+                        _canon = scene / "gaussians.ply"
+                        _shutil.copy2(gs_out.ply_path, _canon)
+                        gaussian["canonical_ply"] = str(_canon)
+                    except Exception:
+                        pass
+            except Exception as exc:
+                gaussian = {"status": "failed", "reason": f"{type(exc).__name__}: {exc}"}
+        _run_log(run_id, "gaussian_splatting", f"3DGS {gaussian.get('status')}: {gaussian.get('reason','') or gaussian.get('gaussian_count','')}")
+
     with db.session(_db()) as conn:
         db.insert(conn, "point_cloud_assets", {
             "id": db.new_id(), "run_id": run_id, "kind": "filtered",
@@ -479,6 +545,23 @@ def run_reconstruction_job(ctx: JobContext, project_id: str, run_id: str, config
             "checksum": storage.sha256_file(filtered_ply),
             "point_count": int(len(filt_pts)), "format": "ply", "created_at": db.utcnow(),
         })
+
+    # ---- metrics + validity gate (computed before manifest)
+    db_stats: dict[str, Any] = {}
+    if engine_used == "colmap_cli":
+        db_stats = ColmapCliReconstructor().read_database_stats(work_root / "database.db")
+    registered = len(model.images)
+    sparse_points = int(model.points.shape[0])
+    # A run can register every camera and still collapse the geometry into a dot.
+    # Measured against where the cameras stood, that is a failed solve, not a scene.
+    spread = densify.spread_ratio(model.points, [im.center() for im in model.images.values()])
+    collapsed = registered > 1 and spread < MIN_SPREAD_RATIO
+    valid = (
+        registered >= MIN_REGISTERED_IMAGES
+        and sparse_points >= MIN_SPARSE_POINTS
+        and not collapsed
+    )
+    duration = time.time() - started
 
     # ---- manifest
     stats = pc.bounds(filt_pts)
@@ -488,6 +571,7 @@ def run_reconstruction_job(ctx: JobContext, project_id: str, run_id: str, config
         units="reconstruction_units",
         extra={
             "run_id": run_id,
+            "valid": bool(valid),
             "geometry_source": source,
             "geometry_label": source,
             "dense_status": result.get("dense_status"),
@@ -501,6 +585,8 @@ def run_reconstruction_job(ctx: JobContext, project_id: str, run_id: str, config
                 "ply": "scene/points.ply",
                 "method": source,
                 "density_notes": result.get("densify"),
+                "is_measured_dense": source == "dense_mvs",
+                "is_interpolated_fallback": source == "densified_sparse",
             },
             "mono_depth": {
                 **mono.manifest(),
@@ -532,6 +618,7 @@ def run_reconstruction_job(ctx: JobContext, project_id: str, run_id: str, config
                 "layer": "advisory_semantics",
             },
             "mesh_ply": mesh_rel,
+            "gaussian_splatting": gaussian,
             # COLMAP sees staged file names; compare in that namespace, then map
             # back to the names the operator uploaded.
             "unregistered_images": sorted(
@@ -542,22 +629,6 @@ def run_reconstruction_job(ctx: JobContext, project_id: str, run_id: str, config
     )
     (scene / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
 
-    # ---- metrics + validity gate
-    db_stats: dict[str, Any] = {}
-    if engine_used == "colmap_cli":
-        db_stats = ColmapCliReconstructor().read_database_stats(work_root / "database.db")
-    registered = len(model.images)
-    sparse_points = int(model.points.shape[0])
-    # A run can register every camera and still collapse the geometry into a dot.
-    # Measured against where the cameras stood, that is a failed solve, not a scene.
-    spread = densify.spread_ratio(model.points, [im.center() for im in model.images.values()])
-    collapsed = registered > 1 and spread < MIN_SPREAD_RATIO
-    valid = (
-        registered >= MIN_REGISTERED_IMAGES
-        and sparse_points >= MIN_SPARSE_POINTS
-        and not collapsed
-    )
-    duration = time.time() - started
 
     with db.session(_db()) as conn:
         db.insert(conn, "reconstruction_metrics", {
@@ -671,7 +742,7 @@ def run_perception_job(ctx: JobContext, project_id: str, run_id: str, prompts: l
         path = image_abs_path(asset)
         ctx.progress("perception", 0.05 + 0.55 * idx / max(1, len(image_rows)), f"detecting in {pose['image_name']}")
         try:
-            detections = detector.detect(path, prompts, threshold=0.30)
+            detections = detector.detect(path, prompts, threshold=0.25)
         except Exception as exc:
             ctx.log("perception", f"detection failed on {pose['image_name']}: {exc}", "warning")
             continue
@@ -772,7 +843,7 @@ def run_perception_job(ctx: JobContext, project_id: str, run_id: str, prompts: l
 
 def _find_model_dir(project_id: str, run_id: str) -> Path:
     base = storage.colmap_dir(project_id, run_id) / "sparse"
-    candidates = [p for p in base.iterdir() if p.is_dir() and (p / "images.bin").exists()]
+    candidates = sorted({p.parent for p in base.rglob("images.bin")}) if base.exists() else []
     if not candidates:
         raise FileNotFoundError(f"no sparse model for run {run_id}")
     return max(candidates, key=lambda p: (p / "images.bin").stat().st_size)

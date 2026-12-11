@@ -293,10 +293,14 @@ button { font: inherit; color: inherit; }
 .view-block { display: flex; flex-direction: column; min-height: 0; border-bottom: 1px solid var(--line); }
 .view-block:last-child { border-bottom: 0; }
 .view-head {
+  display: flex; align-items: center; justify-content: space-between; gap: 12px;
   font-family: var(--mono); font-size: 9px; font-weight: 600;
   text-transform: uppercase; letter-spacing: 0.18em; color: var(--muted);
-  padding: 6px 12px; border-bottom: 1px solid var(--line); background: var(--bg);
+  padding: 5px 12px; border-bottom: 1px solid var(--line); background: var(--bg);
 }
+.view-tools { display: flex; align-items: center; gap: 8px; text-transform: none; letter-spacing: 0; }
+.view-tool { display: flex; align-items: center; gap: 6px; font-size: 10px; color: var(--muted); }
+.view-tool input[type="range"] { width: 80px; accent-color: var(--accent); cursor: pointer; }
 .viewer3d { flex: 1; min-height: 0; }
 .map2d { flex: 1; min-height: 0; width: 100%; display: block; }
 

@@ -53,6 +53,12 @@ class ReconstructionConfig:
     # PTv3 semantic labels: advisory only, research-only licence, off by default.
     ptv3: str = "off"                  # off | auto | on
     ptv3_max_points: int = 200000
+    # 3D Gaussian Splatting: genuine appearance reconstruction from calibrated cameras.
+    gaussian_splatting: str = "off"   # off | auto | on
+    gs_iterations: int = 3000
+    gs_max_gaussians: int = 500000
+    gs_image_max_size: int = 1600
+    gs_holdout_every: int = 8
     # How many times to run incremental mapping before keeping the widest model.
     # Mapping is not deterministic, so extra attempts rescue captures that would
     # otherwise register only a handful of cameras. Preview trades that for speed.

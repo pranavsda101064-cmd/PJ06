@@ -337,11 +337,27 @@ def project_jobs(project_id: str) -> list[dict[str, Any]]:
 
 
 # -------------------------------------------------------------------- scene
-def _latest_scene(project_id: str) -> tuple[dict[str, Any], str]:
+def _latest_scene(project_id: str, version: int | None = None, run_id: str | None = None) -> tuple[dict[str, Any], str]:
     with db.session(_db()) as conn:
-        row = db.query_one(
-            conn, "SELECT * FROM scene_versions WHERE project_id = ? ORDER BY version DESC LIMIT 1", (project_id,)
-        )
+        row = None
+        if run_id:
+            row = db.query_one(conn, "SELECT * FROM scene_versions WHERE project_id = ? AND run_id = ? ORDER BY version DESC LIMIT 1", (project_id, run_id))
+        elif version is not None:
+            row = db.query_one(conn, "SELECT * FROM scene_versions WHERE project_id = ? AND version = ?", (project_id, version))
+        if row is None and run_id is None and version is None:
+            row = db.query_one(
+                conn,
+                """SELECT sv.* FROM scene_versions sv
+                   JOIN reconstruction_runs rr ON rr.id = sv.run_id
+                   WHERE sv.project_id = ? AND rr.is_valid = 1
+                   ORDER BY sv.version DESC LIMIT 1""",
+                (project_id,),
+            )
+        if row is None and run_id is None and version is None:
+            # Fallback: show latest scene even if invalid, but caller/UI can see run validity via manifest.
+            row = db.query_one(
+                conn, "SELECT * FROM scene_versions WHERE project_id = ? ORDER BY version DESC LIMIT 1", (project_id,)
+            )
         if not row:
             raise HTTPException(404, "project has no valid reconstruction yet")
         manifest = json.loads(row["manifest"])
@@ -379,14 +395,79 @@ def _latest_scene(project_id: str) -> tuple[dict[str, Any], str]:
 
 
 @app.get("/api/projects/{project_id}/scene")
-def get_scene(project_id: str) -> dict[str, Any]:
-    manifest, _ = _latest_scene(project_id)
+def get_scene(project_id: str, version: int | None = None, run_id: str | None = None) -> dict[str, Any]:
+    manifest, _ = _latest_scene(project_id, version=version, run_id=run_id)
+    return manifest
+
+
+@app.get("/api/projects/{project_id}/scene/versions")
+def scene_versions(project_id: str) -> list[dict[str, Any]]:
+    from .. import db
+    with db.session(_db()) as conn:
+        rows = db.query_all(
+            conn,
+            """
+            SELECT sv.id, sv.version, sv.run_id, sv.created_at, sv.checksum,
+                   rr.status AS run_status, rr.stage AS run_stage, rr.is_valid,
+                   rr.preset, rr.started_at, rr.finished_at, rr.error
+            FROM scene_versions sv
+            JOIN reconstruction_runs rr ON rr.id = sv.run_id
+            WHERE sv.project_id = ?
+            ORDER BY sv.version DESC
+            """,
+            (project_id,),
+        )
+    out = []
+    for r in rows:
+        item = dict(r)
+        # attach small manifest summary for compare UI
+        try:
+            mpath = storage.run_dir(project_id, r["run_id"]) / "scene" / "manifest.json"
+            if mpath.exists():
+                m = json.loads(mpath.read_text(encoding="utf-8"))
+                item["summary"] = {
+                    "point_count": m.get("point_count"),
+                    "filtered_point_count": m.get("filtered_point_count"),
+                    "valid": m.get("valid"),
+                    "dense_source": m.get("dense_source"),
+                    "gaussian_splatting": (m.get("gaussian_splatting") or {}).get("status"),
+                    "mesh": bool(m.get("mesh_ply")),
+                }
+        except Exception:
+            pass
+        out.append(item)
+    return out
+
+
+@app.get("/api/projects/{project_id}/scene/versions/{version}")
+def scene_version(project_id: str, version: int) -> dict[str, Any]:
+    from .. import db
+    with db.session(_db()) as conn:
+        row = db.query_one(
+            conn,
+            "SELECT run_id FROM scene_versions WHERE project_id=? AND version=?",
+            (project_id, version),
+        )
+        if row is None:
+            raise HTTPException(404, "scene version not found")
+        run_id = row["run_id"]
+    manifest_path = storage.run_dir(project_id, run_id) / "scene" / "manifest.json"
+    if not manifest_path.exists():
+        raise HTTPException(404, "scene manifest missing")
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    with db.session(_db()) as conn:
+        objects = db.query_all(conn, "SELECT * FROM spatial_objects WHERE run_id = ?", (run_id,))
+        rels = db.query_all(conn, "SELECT * FROM spatial_relationships WHERE project_id = ?", (project_id,))
+    manifest["version"] = version
+    manifest["run_id"] = run_id
+    manifest["objects"] = [{"id": o["id"], "class_name": o["class_name"], "centroid": [o["centroid_x"], o["centroid_y"], o["centroid_z"]], "observation_count": o["observation_count"], "detection_confidence": o["detection_confidence"]} for o in objects]
+    manifest["relationships"] = rels
     return manifest
 
 
 @app.get("/api/projects/{project_id}/scene/points.bin")
-def scene_points(project_id: str) -> Response:
-    manifest, run_id = _latest_scene(project_id)
+def scene_points(project_id: str, version: int | None = None, run_id: str | None = None) -> Response:
+    manifest, run_id = _latest_scene(project_id, version=version, run_id=run_id)
     path = storage.run_dir(project_id, run_id) / "scene" / "points.bin"
     if not path.exists():
         raise HTTPException(404, "point cloud binary not generated")
@@ -394,8 +475,8 @@ def scene_points(project_id: str) -> Response:
 
 
 @app.get("/api/projects/{project_id}/scene/mesh.ply")
-def scene_mesh(project_id: str) -> FileResponse:
-    manifest, run_id = _latest_scene(project_id)
+def scene_mesh(project_id: str, version: int | None = None, run_id: str | None = None) -> FileResponse:
+    manifest, run_id = _latest_scene(project_id, version=version, run_id=run_id)
     if not manifest.get("mesh_ply"):
         raise HTTPException(404, "no mesh for this reconstruction")
     path = storage.run_dir(project_id, run_id) / "scene" / "mesh.ply"
@@ -405,8 +486,8 @@ def scene_mesh(project_id: str) -> FileResponse:
 
 
 @app.get("/api/projects/{project_id}/scene/points.ply")
-def scene_points_ply(project_id: str) -> FileResponse:
-    manifest, run_id = _latest_scene(project_id)
+def scene_points_ply(project_id: str, version: int | None = None, run_id: str | None = None) -> FileResponse:
+    manifest, run_id = _latest_scene(project_id, version=version, run_id=run_id)
     path = storage.run_dir(project_id, run_id) / "scene" / "points.ply"
     if not path.exists():
         raise HTTPException(404, "point cloud not generated")
@@ -414,8 +495,8 @@ def scene_points_ply(project_id: str) -> FileResponse:
 
 
 @app.get("/api/projects/{project_id}/scene/mapanything.bin")
-def scene_mapanything(project_id: str) -> FileResponse:
-    manifest, run_id = _latest_scene(project_id)
+def scene_mapanything(project_id: str, version: int | None = None, run_id: str | None = None) -> FileResponse:
+    manifest, run_id = _latest_scene(project_id, version=version, run_id=run_id)
     layer = manifest.get("mapanything") or {}
     path = storage.run_dir(project_id, run_id) / "scene" / "mapanything.bin"
     if layer.get("status") != "ok" or not path.exists():
@@ -424,8 +505,8 @@ def scene_mapanything(project_id: str) -> FileResponse:
 
 
 @app.get("/api/projects/{project_id}/scene/mapanything.ply")
-def scene_mapanything_ply(project_id: str) -> FileResponse:
-    manifest, run_id = _latest_scene(project_id)
+def scene_mapanything_ply(project_id: str, version: int | None = None, run_id: str | None = None) -> FileResponse:
+    manifest, run_id = _latest_scene(project_id, version=version, run_id=run_id)
     layer = manifest.get("mapanything") or {}
     path = storage.run_dir(project_id, run_id) / "scene" / "mapanything.ply"
     if layer.get("status") != "ok" or not path.exists():
@@ -434,8 +515,8 @@ def scene_mapanything_ply(project_id: str) -> FileResponse:
 
 
 @app.get("/api/projects/{project_id}/scene/ptv3_labels.bin")
-def scene_ptv3_labels(project_id: str) -> FileResponse:
-    manifest, run_id = _latest_scene(project_id)
+def scene_ptv3_labels(project_id: str, version: int | None = None, run_id: str | None = None) -> FileResponse:
+    manifest, run_id = _latest_scene(project_id, version=version, run_id=run_id)
     layer = manifest.get("ptv3") or {}
     path = storage.run_dir(project_id, run_id) / "scene" / "ptv3_labels.bin"
     if layer.get("status") != "ok" or not path.exists():
@@ -444,8 +525,8 @@ def scene_ptv3_labels(project_id: str) -> FileResponse:
 
 
 @app.get("/api/projects/{project_id}/scene/ptv3_semantics.ply")
-def scene_ptv3_ply(project_id: str) -> FileResponse:
-    manifest, run_id = _latest_scene(project_id)
+def scene_ptv3_ply(project_id: str, version: int | None = None, run_id: str | None = None) -> FileResponse:
+    manifest, run_id = _latest_scene(project_id, version=version, run_id=run_id)
     layer = manifest.get("ptv3") or {}
     path = storage.run_dir(project_id, run_id) / "scene" / "ptv3_semantics.ply"
     if layer.get("status") != "ok" or not path.exists():
@@ -454,14 +535,83 @@ def scene_ptv3_ply(project_id: str) -> FileResponse:
 
 
 @app.get("/api/projects/{project_id}/scene/mono_depth.bin")
-def scene_mono_depth(project_id: str) -> FileResponse:
-    manifest, run_id = _latest_scene(project_id)
+def scene_mono_depth(project_id: str, version: int | None = None, run_id: str | None = None) -> FileResponse:
+    manifest, run_id = _latest_scene(project_id, version=version, run_id=run_id)
     layer = manifest.get("mono_depth") or {}
     path = storage.run_dir(project_id, run_id) / "scene" / "mono_depth.bin"
     if layer.get("status") != "ok" or not path.exists():
         raise HTTPException(404, "no monocular-depth hypothesis layer for this reconstruction")
     return FileResponse(path, media_type="application/octet-stream")
 
+
+
+@app.get("/api/projects/{project_id}/scene/gaussians.ply")
+def scene_gaussians(project_id: str, version: int | None = None, run_id: str | None = None) -> FileResponse:
+    manifest, run_id = _latest_scene(project_id, version=version, run_id=run_id)
+    layer = manifest.get("gaussian_splatting") or {}
+    if layer.get("status") != "ok":
+        raise HTTPException(404, f"no 3D Gaussian Splatting model for this reconstruction ({layer.get('status','missing')})")
+    rel = layer.get("ply_path") or layer.get("model_path")
+    candidates = []
+    if rel:
+        candidates.append(storage.abs_from_data_root(rel))
+    candidates += [
+        storage.run_dir(project_id, run_id) / "scene" / "gaussians.ply",
+        storage.run_dir(project_id, run_id) / "scene" / "gaussian_splatting" / "point_cloud.ply",
+        storage.run_dir(project_id, run_id) / "scene" / "gaussians" / "point_cloud.ply",
+    ]
+    path = next((c for c in candidates if c.exists()), None)
+    if path is None:
+        raise HTTPException(404, "3DGS PLY file missing")
+    return FileResponse(path, media_type="application/octet-stream")
+
+@app.get("/api/projects/{project_id}/scene/gaussians/meta.json")
+def scene_gaussians_meta(project_id: str, version: int | None = None, run_id: str | None = None) -> dict[str, Any]:
+    manifest, _ = _latest_scene(project_id, version=version, run_id=run_id)
+    return manifest.get("gaussian_splatting") or {"status": "missing"}
+
+
+@app.get("/api/projects/{project_id}/export")
+def export_project(project_id: str) -> Response:
+    import io, zipfile
+    with db.session(_db()) as conn:
+        project = db.query_one(conn, "SELECT * FROM projects WHERE id=?", (project_id,))
+    if project is None:
+        raise HTTPException(404, "project not found")
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as z:
+        # metadata
+        with db.session(_db()) as conn:
+            runs = db.query_all(conn, "SELECT * FROM reconstruction_runs WHERE project_id=? ORDER BY created_at DESC", (project_id,))
+            scenes = db.query_all(conn, "SELECT * FROM scene_versions WHERE project_id=? ORDER BY version DESC", (project_id,))
+            imgs = db.query_all(conn, "SELECT id,original_name,stored_path,checksum,width,height,source_kind,status,created_at FROM image_assets WHERE project_id=?", (project_id,))
+        z.writestr("project.json", json.dumps(project, indent=2))
+        z.writestr("runs.json", json.dumps(runs, indent=2))
+        z.writestr("scene_versions.json", json.dumps(scenes, indent=2))
+        z.writestr("images.json", json.dumps(imgs, indent=2))
+        # latest scene artifacts
+        try:
+            manifest, run_id = _latest_scene(project_id)
+            scene = storage.run_dir(project_id, run_id) / "scene"
+            for name in ["manifest.json", "cameras.json", "points.ply", "points.bin", "mesh.ply", "gaussians.ply", "mapanything.ply", "ptv3_semantics.ply", "report.json"]:
+                p = scene / name
+                if p.exists():
+                    z.write(p, f"scene/{name}")
+            # include gaussian splatting outputs if present
+            gs = scene / "gaussian_splatting"
+            for name in ["point_cloud.ply", "cameras.json", "metrics.json", "train_config.json"]:
+                p = gs / name
+                if p.exists():
+                    z.write(p, f"scene/gaussian_splatting/{name}")
+            renders = gs / "renders"
+            if renders.exists():
+                for p in sorted(renders.glob("*.png"))[:8]:
+                    z.write(p, f"scene/gaussian_splatting/renders/{p.name}")
+        except HTTPException:
+            pass
+    buf.seek(0)
+    return Response(buf.getvalue(), media_type="application/zip",
+                    headers={"Content-Disposition": f'attachment; filename="project_{project_id[:8]}_export.zip"'})
 
 # ------------------------------------------------------------ model registry
 DEFAULT_REGISTRY = [

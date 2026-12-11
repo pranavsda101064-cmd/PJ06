@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { api, ImageRow, Job, Project, RunSummary } from "../lib/api";
+import { api, Capabilities, ImageRow, Job, Project, RunSummary } from "../lib/api";
 
 export default function ProjectView({
   projectId,
@@ -16,6 +16,12 @@ export default function ProjectView({
   const [images, setImages] = useState<ImageRow[]>([]);
   const [job, setJob] = useState<Job | null>(null);
   const [preset, setPreset] = useState("standard");
+  const [matcher, setMatcher] = useState("auto");
+  const [caps, setCaps] = useState<Capabilities | null>(null);
+  const [useMapAnything, setUseMapAnything] = useState(false);
+  const [useMonoDepth, setUseMonoDepth] = useState(false);
+  const [usePtv3, setUsePtv3] = useState(false);
+  const [use3DGS, setUse3DGS] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [dragging, setDragging] = useState(false);
   const [prompts, setPrompts] = useState("building, door, window, tree, pole, road, vehicle");
@@ -31,6 +37,15 @@ export default function ProjectView({
 
   useEffect(() => {
     load();
+    api
+      .capabilities()
+      .then((c) => {
+        setCaps(c);
+        setUseMapAnything(Boolean(c?.mapanything?.available && c?.mapanything?.allowed));
+        setUseMonoDepth(Boolean(c?.mono_depth?.available && c?.mono_depth?.allowed));
+        setUsePtv3(Boolean(c?.ptv3?.available && c?.ptv3?.allowed));
+      })
+      .catch(() => undefined);
   }, [load]);
 
   useEffect(() => {
@@ -95,7 +110,14 @@ export default function ProjectView({
   const startReconstruction = async () => {
     setError(null);
     try {
-      const r = await api.reconstruct(projectId, preset);
+      const overrides: Record<string, any> = {
+        matcher,
+        mapanything: useMapAnything ? "on" : "off",
+        mono_depth: useMonoDepth ? "on" : "off",
+        ptv3: usePtv3 ? "on" : "off",
+        gaussian_splatting: use3DGS ? "on" : "off",
+      };
+      const r = await api.reconstruct(projectId, preset, overrides);
       setJob(await api.job(r.job_id));
     } catch (e: any) {
       setError(String(e.message ?? e));
@@ -253,12 +275,58 @@ export default function ProjectView({
             <option value="standard">Standard - balanced, dense if supported</option>
             <option value="high">High - large images, dense + mesh</option>
           </select>
+          <select className="input" value={matcher} onChange={(e) => setMatcher(e.target.value)}>
+            <option value="auto">Matcher: Auto (SIFT)</option>
+            <option value="exhaustive">Matcher: Exhaustive SIFT</option>
+            <option value="sequential">Matcher: Sequential SIFT</option>
+            {caps?.lightglue?.available && (
+              <option value="lightglue">Matcher: ALIKED + LightGlue</option>
+            )}
+          </select>
           <button className="btn primary" onClick={startReconstruction} disabled={images.length < 2}>
             Run reconstruction
           </button>
           <button className="btn" onClick={startPerception} disabled={!validRun}>
             Detect objects
           </button>
+        </div>
+        <div className="row" style={{ gap: 16, flexWrap: "wrap", marginTop: 8 }}>
+          <label className="check">
+            <input
+              type="checkbox"
+              checked={useMapAnything}
+              disabled={!caps?.mapanything?.available || !caps?.mapanything?.allowed}
+              onChange={(e) => setUseMapAnything(e.target.checked)}
+            />
+            MapAnything dense 3D {!caps?.mapanything?.available ? "(unavailable)" : !caps?.mapanything?.allowed ? "(ATLAS_MAPANYTHING=0)" : ""}
+          </label>
+          <label className="check">
+            <input
+              type="checkbox"
+              checked={useMonoDepth}
+              disabled={!caps?.mono_depth?.available || !caps?.mono_depth?.allowed}
+              onChange={(e) => setUseMonoDepth(e.target.checked)}
+            />
+            Depth Anything V2 fill {!caps?.mono_depth?.available ? "(unavailable)" : !caps?.mono_depth?.allowed ? "(ATLAS_MONO_DEPTH=0)" : ""}
+          </label>
+          <label className="check">
+            <input
+              type="checkbox"
+              checked={usePtv3}
+              disabled={!caps?.ptv3?.available || !caps?.ptv3?.allowed}
+              onChange={(e) => setUsePtv3(e.target.checked)}
+            />
+            PTv3 semantics {!caps?.ptv3?.available ? "(unavailable)" : !caps?.ptv3?.allowed ? "(ATLAS_PTV3=0)" : ""}
+          </label>
+          <label className="check">
+            <input
+              type="checkbox"
+              checked={use3DGS}
+              disabled={!caps?.gaussian_splatting?.available || !caps?.gaussian_splatting?.allowed}
+              onChange={(e) => setUse3DGS(e.target.checked)}
+            />
+            3D Gaussian Splatting {!caps?.gaussian_splatting?.available ? "(unavailable)" : !caps?.gaussian_splatting?.allowed ? "(ATLAS_3DGS=0)" : ""}
+          </label>
         </div>
         {images.length < 2 && (
           <p className="hint">
@@ -269,8 +337,9 @@ export default function ProjectView({
         )}
         <input className="input" value={prompts} onChange={(e) => setPrompts(e.target.value)} placeholder="object prompts, comma separated" />
         <p className="hint">
-          Detection needs GroundingDINO/SAM 2 installed on this device. Without them ATLAS reports the missing dependency
-          and produces no objects - it never invents them.
+          {caps?.detector?.available
+            ? "Grounding DINO" + (caps?.segmenter?.available ? " + SAM 2" : "") + " ready for 3D object detection."
+            : "Detection needs GroundingDINO/SAM 2 installed on this device. Without them ATLAS reports the missing dependency and produces no objects - it never invents them."}
         </p>
 
         {job && (

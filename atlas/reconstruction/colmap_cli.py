@@ -379,7 +379,7 @@ class ColmapCliReconstructor:
         attempts = max(1, int(config.mapping_attempts))
         mapper_span = _STAGE_WEIGHTS["sparse_sfm"]
         best_dir: Path | None = None
-        best_rank = (-1, -1.0)
+        best_rank = (-1, -1.0, -1.0)
         last_tail = ""
         for attempt in range(1, attempts + 1):
             attempt_root = sparse_root / f"attempt{attempt}"
@@ -394,11 +394,10 @@ class ColmapCliReconstructor:
                         "--output_path", str(attempt_root),
                         "--Mapper.num_threads", str(config.num_threads),
                         "--Mapper.ba_global_function_tolerance", "1e-6",
-                        # Keep the principal point at the image centre and hold the
-                        # distortion at zero: both are unobservable on a short
-                        # baseline and drift badly when left free.
+                        # Keep the principal point at the image centre; allow single radial k1
+                        # refinement once >= 6 views constrain it.
                         "--Mapper.ba_refine_principal_point", "0",
-                        "--Mapper.ba_refine_extra_params", "0",
+                        "--Mapper.ba_refine_extra_params", "1" if num_images >= 6 else "0",
                     ],
                     "sparse_sfm", on_progress, cancel,
                     base, mapper_span / attempts,
@@ -416,7 +415,11 @@ class ColmapCliReconstructor:
                 if not candidate_model.images:
                     continue
                 spread = _geometry_spread(candidate_model)
-                rank = (1 if spread >= 0.01 else 0, float(len(candidate_model.images)))
+                rank = (
+                    1 if spread >= 0.01 else 0,
+                    float(len(candidate_model.images)),
+                    float(len(candidate_model.points)),
+                )
                 if rank > best_rank:
                     best_dir, best_rank = candidate, rank
             if best_rank[1] >= num_images:
@@ -442,6 +445,7 @@ class ColmapCliReconstructor:
             "engine": self.name,
             "colmap_version": self.version(),
             "sparse_dir": str(model_dir),
+            "images_dir": str(image_dir),
             "model": model,
             "matcher": matcher_used,
             "gpu_note": gpu_note,
@@ -523,12 +527,17 @@ class ColmapCliReconstructor:
 
         fused = dense_root / "fused.ply"
         on_progress("dense_fuse", 0.94, "fusing depth maps into a point cloud")
+        sparse_imgs = len(read_model(model_dir).images)
+        min_num_pixels = "2" if sparse_imgs < 12 else "3"
         self._stream(
             [
                 "stereo_fusion",
                 "--workspace_path", str(dense_root),
                 "--workspace_format", "COLMAP",
                 "--input_type", "geometric",
+                "--StereoFusion.min_num_pixels", min_num_pixels,
+                "--StereoFusion.max_reproj_error", "3.0",
+                "--StereoFusion.max_depth_error", "0.02",
                 "--output_path", str(fused),
             ],
             "dense_fuse", on_progress, cancel, 0.94, 0.04, config.timeout_s, logs,

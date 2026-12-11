@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from "react";
 import { api, classColor, Scene } from "../lib/api";
 import Viewer3D from "./Viewer3D";
 import Map2D from "./Map2D";
+import GaussianSplatViewer from "../viewers/GaussianSplatViewer/GaussianSplatViewer";
 
 const LAYER_DEFS = [
   { key: "points", label: "Reconstructed points" },
@@ -17,6 +18,7 @@ export default function Explorer({ projectId, onBack }: { projectId: string; onB
   const [scene, setScene] = useState<Scene | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [mode, setMode] = useState<"pointcloud" | "mesh" | "camera" | "semantic" | "gaussian">("pointcloud");
   const [layers, setLayers] = useState({
     points: true,
     cameras: true,
@@ -27,11 +29,19 @@ export default function Explorer({ projectId, onBack }: { projectId: string; onB
     ptv3: false,
   });
   const [search, setSearch] = useState("");
+  const [pointScale, setPointScale] = useState(1.0);
+  const [darkBg, setDarkBg] = useState(true);
+  const [resetSignal, setResetSignal] = useState(0);
 
   useEffect(() => {
     api
       .scene(projectId)
-      .then(setScene)
+      .then((s) => {
+        setScene(s);
+        if (s.mapanything?.status === "ok" && (s.geometry_source !== "dense_mvs" || s.points.count < 5000)) {
+          setLayers((prev) => ({ ...prev, mapanything: true }));
+        }
+      })
       .catch((e) => setError(String(e.message ?? e)));
   }, [projectId]);
 
@@ -158,7 +168,46 @@ export default function Explorer({ projectId, onBack }: { projectId: string; onB
 
       <div className="views">
         <div className="view-block">
-          <div className="view-head">3D spatial view</div>
+          <div className="view-head">
+            <span>3D spatial view</span>
+            <div className="view-tools">
+              <label className="view-tool">
+                Point size
+                <input type="range" min={0.35} max={2.5} step={0.05} value={pointScale} onChange={(e) => setPointScale(Number(e.target.value))} />
+              </label>
+              <button className="btn tiny" onClick={() => setDarkBg((v) => !v)}>{darkBg ? "Light bg" : "Dark bg"}</button>
+              <button className="btn tiny" onClick={() => setResetSignal((n) => n + 1)}>Reset view</button>
+            </div>
+          </div>
+          <div style={{display:'flex',gap:6,padding:'6px 8px',borderBottom:'1px solid #2a2f36',flexWrap:'wrap'}}>
+            {([
+              ['pointcloud','Point Cloud'],
+              ['mesh','Mesh'],
+              ['camera','Camera Geometry'],
+              ['semantic','Semantic 3D'],
+              ['gaussian','Gaussian Splatting'],
+            ] as const).map(([k,label]) => (
+              <button key={k} className={"btn tiny" + (mode===k?" primary":"")} onClick={() => {
+                setMode(k);
+                if (k==='pointcloud') setLayers(l=>({...l, points:true, mesh:false, cameras:false, objects:false, ptv3:false}));
+                if (k==='mesh') setLayers(l=>({...l, points:false, mesh:true, cameras:false, objects:false, ptv3:false}));
+                if (k==='camera') setLayers(l=>({...l, points:true, mesh:false, cameras:true, objects:false, ptv3:false}));
+                if (k==='semantic') setLayers(l=>({...l, points:true, mesh:false, cameras:false, objects:true, ptv3:true}));
+                if (k==='gaussian') setLayers(l=>({...l, points:false, mesh:false, cameras:false, objects:false, ptv3:false}));
+              }}>{label}</button>
+            ))}
+          </div>
+          {mode === 'gaussian' ? (
+            scene.gaussian_splatting?.status === 'ok' ? (
+              <GaussianSplatViewer plyUrl={api.gaussiansPlyUrl(projectId)} meta={scene.gaussian_splatting} />
+            ) : (
+              <div className="panel" style={{padding:16}}>
+                <h3>3D Gaussian Splatting</h3>
+                <div>Status: <b>{scene.gaussian_splatting?.status ?? 'not generated'}</b></div>
+                <div className="hint">{scene.gaussian_splatting?.reason || 'Run reconstruction with Gaussian Splatting enabled (requires ATLAS_3DGS=1 and gsplat+torch CUDA). No fake splat is shown.'}</div>
+              </div>
+            )
+          ) : (
           <Viewer3D
             scene={scene}
             pointsUrl={pointsUrl}
@@ -169,17 +218,22 @@ export default function Explorer({ projectId, onBack }: { projectId: string; onB
             selectedId={selectedId}
             onSelect={setSelectedId}
             layers={layers}
-          />
+            pointScale={pointScale}
+            darkBg={darkBg}
+            resetSignal={resetSignal}
+          />)}
         </div>
         <div className="view-block map">
-          <div className="view-head">Top-down 2D map</div>
+          <div className="view-head"><span>Top-down 2D map</span></div>
           <Map2D
             scene={scene}
             pointsUrl={pointsUrl}
+            mapanythingUrl={mapanythingUrl}
             selectedId={selectedId}
             onSelect={setSelectedId}
             showCameras={layers.cameras}
             showObjects={layers.objects}
+            showMapAnything={layers.mapanything}
           />
         </div>
       </div>

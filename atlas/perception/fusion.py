@@ -138,9 +138,7 @@ def fuse_observations(
         if obs.support_points < MIN_SUPPORT_POINTS:
             orphans.append(obs)
             continue
-        lo = np.percentile(supported, 5, axis=0)
-        hi = np.percentile(supported, 95, axis=0)
-        obs.centroid = supported.mean(axis=0)
+        obs.centroid = np.median(supported, axis=0)
 
     candidates = [o for o in observations if o.centroid is not None]
     threshold = max(1e-6, scene_diagonal * ASSOCIATION_FRACTION)

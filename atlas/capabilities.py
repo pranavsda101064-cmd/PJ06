@@ -61,12 +61,24 @@ def get_capabilities() -> dict[str, Any]:
     from .geometry.mapanything import mapanything_available
     from .geometry.ptv3 import ptv3_available
     from .geometry.mono_depth import depth_available
+    from .perception.detector import build_detector
+    from .perception.segmenter import build_segmenter
     from .reconstruction.lightglue_backend import lightglue_available
 
     lg_ok, lg_reason = lightglue_available()
     depth_ok, depth_reason = depth_available(None, settings)
     ma_ok, ma_reason = mapanything_available(settings)
     ptv3_ok, ptv3_reason = ptv3_available(settings)
+    det_ok, det_reason = build_detector().available()
+    seg_ok, seg_reason = build_segmenter().available()
+
+    # 3DGS
+    try:
+        from .reconstruction.gaussian_splatting import gaussian_splatting_available
+        gs_ok, gs_reason = gaussian_splatting_available()
+    except Exception as exc:
+        gs_ok, gs_reason = False, f"3DGS unavailable: {type(exc).__name__}: {exc}"
+
 
     return {
         "colmap": {
@@ -107,6 +119,14 @@ def get_capabilities() -> dict[str, Any]:
             "allowed": settings.allow_ptv3,
             "research_only": True,
         },
+        "gaussian_splatting": {
+            "available": gs_ok,
+            "reason": gs_reason,
+            "allowed": settings.allow_3dgs,
+            "note": "Genuine 3DGS training/export; requires gsplat+torch CUDA. Appearance layer, not measured geometry.",
+        },
+        "detector": {"available": det_ok, "reason": det_reason},
+        "segmenter": {"available": seg_ok, "reason": seg_reason},
         "third_party": stack_status(),
         "node": {"path": shutil.which("node")},
         "data_root": str(settings.data_root),

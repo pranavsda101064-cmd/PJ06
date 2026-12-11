@@ -57,13 +57,16 @@ export default function App() {
         </nav>
         <div className="caps">
           <span className={"pill " + (colmapOk ? "ok" : "warn")}>
-            COLMAP {colmapOk ? (caps?.colmap?.version ?? "ready") : "not found"}
+            COLMAP {caps?.colmap?.dense_cuda ? "CUDA" : colmapOk ? "CPU" : "not found"}
           </span>
-          <span className={"pill " + (caps?.open3d?.version ? "ok" : "muted")}>
-            Open3D {caps?.open3d?.version ?? "numpy path"}
+          <span className={"pill " + (caps?.mapanything?.available && caps?.mapanything?.allowed ? "ok" : "muted")}>
+            MapAnything {caps?.mapanything?.available && caps?.mapanything?.allowed ? "ready" : "off"}
+          </span>
+          <span className={"pill " + (caps?.detector?.available ? "ok" : "muted")}>
+            DINO/SAM2 {caps?.detector?.available && caps?.segmenter?.available ? "ready" : "off"}
           </span>
           <span className={"pill " + (caps?.torch?.cuda_available ? "ok" : "muted")}>
-            {caps?.torch?.cuda_available ? "GPU: " + caps?.torch?.device : "CPU execution"}
+            {caps?.torch?.cuda_available ? "GPU: " + caps?.torch?.device : "CPU"}
           </span>
         </div>
       </header>

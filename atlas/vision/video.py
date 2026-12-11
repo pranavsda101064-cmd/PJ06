@@ -211,6 +211,20 @@ def select_frames(
         if dhash:
             kept_hashes.append(dhash)
 
+    # Short clips need enough overlapping views for SfM; if strict dedup dropped
+    # below 12 frames, relax to near-exact duplicates only.
+    if len(kept) < min(12, len(sharp)):
+        kept = []
+        kept_hashes = []
+        rejected_duplicate = 0
+        for frame, _blur, dhash in sharp:
+            if dhash and any(_hamming(dhash, other) <= 1 for other in kept_hashes):
+                rejected_duplicate += 1
+                continue
+            kept.append(frame)
+            if dhash:
+                kept_hashes.append(dhash)
+
     if len(kept) > max_frames:
         stride = len(kept) / max_frames
         kept = [kept[int(i * stride)] for i in range(max_frames)]

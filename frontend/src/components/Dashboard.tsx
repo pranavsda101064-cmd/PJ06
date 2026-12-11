@@ -89,13 +89,17 @@ export default function Dashboard({
 
       {caps && (
         <section className="panel">
-          <h2>Runtime</h2>
+          <h2>Runtime &amp; Installed Models</h2>
           <div className="kv-grid">
             <div><span>COLMAP</span><b>{caps.colmap?.binary ?? "not found"}</b></div>
-            <div><span>Version</span><b>{caps.colmap?.version ?? "-"}</b></div>
-            <div><span>pycolmap</span><b>{caps.pycolmap?.version ?? "absent"}</b></div>
-            <div><span>Open3D</span><b>{caps.open3d?.version ?? "absent (numpy path)"}</b></div>
+            <div><span>COLMAP Dense CUDA</span><b>{caps.colmap?.dense_cuda ? "available" : "unavailable"}</b></div>
+            <div><span>MapAnything</span><b>{caps.mapanything?.available ? (caps.mapanything?.allowed ? "ready" : "installed (ATLAS_MAPANYTHING=0)") : "absent"}</b></div>
+            <div><span>Depth Anything V2</span><b>{caps.mono_depth?.available ? (caps.mono_depth?.allowed ? "ready" : "installed (ATLAS_MONO_DEPTH=0)") : "absent"}</b></div>
+            <div><span>PTv3 Semantics</span><b>{caps.ptv3?.available ? (caps.ptv3?.allowed ? "ready" : "installed (ATLAS_PTV3=0)") : "absent"}</b></div>
+            <div><span>Grounding DINO / SAM 2</span><b>{caps.detector?.available ? (caps.segmenter?.available ? "both ready" : "detector only") : "absent"}</b></div>
+            <div><span>ALIKED + LightGlue</span><b>{caps.lightglue?.available ? "ready" : "absent"}</b></div>
             <div><span>GPU</span><b>{caps.torch?.cuda_available ? caps.torch?.device : "CPU only"}</b></div>
+            <div><span>Open3D</span><b>{caps.open3d?.version ?? "scipy k-NN path"}</b></div>
             <div><span>Data root</span><b className="mono">{caps.data_root}</b></div>
           </div>
         </section>

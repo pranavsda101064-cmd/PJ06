@@ -9,6 +9,53 @@ function w2t(v: number[]): THREE.Vector3 {
   return new THREE.Vector3(v[0], v[2], -v[1]);
 }
 
+function makeDiscSprite(): THREE.CanvasTexture {
+  const size = 32;
+  const canvas = document.createElement("canvas");
+  canvas.width = size;
+  canvas.height = size;
+  const ctx = canvas.getContext("2d")!;
+  const r = size / 2;
+  const grad = ctx.createRadialGradient(r, r, 0, r, r, r);
+  grad.addColorStop(0, "rgba(255,255,255,1)");
+  grad.addColorStop(0.75, "rgba(255,255,255,0.95)");
+  grad.addColorStop(1, "rgba(255,255,255,0)");
+  ctx.fillStyle = grad;
+  ctx.beginPath();
+  ctx.arc(r, r, r, 0, Math.PI * 2);
+  ctx.fill();
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.needsUpdate = true;
+  return tex;
+}
+
+function robustCloudBox(pos: Float32Array): { center: THREE.Vector3; diag: number } {
+  const n = Math.floor(pos.length / 3);
+  if (n < 4) {
+    return { center: new THREE.Vector3(), diag: 1 };
+  }
+  const stride = Math.max(1, Math.floor(n / 4096));
+  const xs: number[] = [];
+  const ys: number[] = [];
+  const zs: number[] = [];
+  for (let i = 0; i < n; i += stride) {
+    xs.push(pos[i * 3]);
+    ys.push(pos[i * 3 + 1]);
+    zs.push(pos[i * 3 + 2]);
+  }
+  xs.sort((a, b) => a - b);
+  ys.sort((a, b) => a - b);
+  zs.sort((a, b) => a - b);
+  const loIdx = Math.floor(xs.length * 0.02);
+  const hiIdx = Math.min(xs.length - 1, Math.ceil(xs.length * 0.98));
+  const lo = new THREE.Vector3(xs[loIdx], ys[loIdx], zs[loIdx]);
+  const hi = new THREE.Vector3(xs[hiIdx], ys[hiIdx], zs[hiIdx]);
+  return {
+    center: lo.clone().add(hi).multiplyScalar(0.5),
+    diag: Math.max(lo.distanceTo(hi), 1e-3),
+  };
+}
+
 type Layers = {
   points: boolean;
   cameras: boolean;
@@ -40,6 +87,9 @@ export default function Viewer3D({
   selectedId,
   onSelect,
   layers,
+  pointScale = 1.0,
+  darkBg = true,
+  resetSignal = 0,
 }: {
   scene: Scene;
   pointsUrl: string;
@@ -50,6 +100,9 @@ export default function Viewer3D({
   selectedId: string | null;
   onSelect: (id: string | null) => void;
   layers: Layers;
+  pointScale?: number;
+  darkBg?: boolean;
+  resetSignal?: number;
 }) {
   const hostRef = useRef<HTMLDivElement>(null);
   const stateRef = useRef<any>({});
@@ -59,6 +112,9 @@ export default function Viewer3D({
   // it is now, not as it was when the effect started.
   const layersRef = useRef(layers);
   layersRef.current = layers;
+  const pointScaleRef = useRef(pointScale);
+  pointScaleRef.current = pointScale;
+  const frameRef = useRef<{ center: THREE.Vector3; diag: number } | null>(null);
 
   // ---- one-time engine setup
   useEffect(() => {
@@ -68,11 +124,11 @@ export default function Viewer3D({
     const renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: "high-performance" });
     renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
     renderer.setSize(host.clientWidth, host.clientHeight);
-    renderer.setClearColor(0xfbfbf9, 1);
+    renderer.setClearColor(darkBg ? 0x111317 : 0xfbfbf9, 1);
     host.appendChild(renderer.domElement);
 
     const sceneObj = new THREE.Scene();
-    sceneObj.fog = new THREE.FogExp2(0xfbfbf9, 0.0007);
+    sceneObj.fog = new THREE.FogExp2(darkBg ? 0x111317 : 0xfbfbf9, 0.0005);
 
     const camera = new THREE.PerspectiveCamera(55, host.clientWidth / host.clientHeight, 0.01, 1e6);
     const controls = new OrbitControls(camera, renderer.domElement);
@@ -192,48 +248,71 @@ export default function Viewer3D({
           return { pos, col, count };
         });
 
-    const makePoints = (cloud: Loaded, hypothesis: boolean) => {
+    const makePoints = (cloud: Loaded, hypothesis: boolean, sprite: THREE.CanvasTexture) => {
       const geo = new THREE.BufferGeometry();
       geo.setAttribute("position", new THREE.BufferAttribute(cloud.pos, 3));
       geo.setAttribute("color", new THREE.BufferAttribute(cloud.col, 3));
-      // Density decides the point size: a sparse cloud needs bigger dots to read
-      // as a surface, while a dense one should stay fine instead of clumping.
-      const perPoint = diag / Math.cbrt(Math.max(cloud.count, 1));
+      // Use robust p2..p98 diagonal so stray outliers never inflate point size.
+      const rb = robustCloudBox(cloud.pos);
+      const rDiag = rb.diag || diag;
+      const perPoint = rDiag / Math.cbrt(Math.max(cloud.count, 1));
+      const baseSize = Math.max(rDiag / 3000, Math.min(rDiag / 480, perPoint * 1.15));
       const mat = new THREE.PointsMaterial({
-        size: Math.max(diag / 2200, Math.min(diag / 260, perPoint * 1.6)),
+        size: baseSize * pointScaleRef.current,
+        map: sprite,
+        alphaTest: 0.25,
         vertexColors: true,
         sizeAttenuation: true,
         transparent: hypothesis,
-        opacity: hypothesis ? 0.45 : 1,
+        opacity: hypothesis ? 0.85 : 1,
       });
-      return new THREE.Points(geo, mat);
+      const obj = new THREE.Points(geo, mat);
+      obj.userData.baseSize = baseSize;
+      obj.userData.robustBox = rb;
+      return obj;
     };
+
+    const applyFrame = (center: THREE.Vector3, rDiag: number) => {
+      frameRef.current = { center: center.clone(), diag: rDiag };
+      st.controls.target.copy(center);
+      st.camera.position.copy(center.clone().add(new THREE.Vector3(rDiag * 0.55, rDiag * 0.45, rDiag * 0.65)));
+      st.camera.near = Math.max(rDiag / 5000, 0.001);
+      st.camera.far = Math.max(rDiag * 60, 50);
+      st.camera.updateProjectionMatrix();
+      st.controls.update();
+      st.grid.position.copy(center);
+      st.grid.scale.setScalar(rDiag / 80);
+    };
+
+    const sprite = makeDiscSprite();
 
     const loadPoints = (url: string, group: THREE.Group, hypothesis: boolean) => {
       fetchCloud(url)
         .then((cloud) => {
           if (cancelled) return;
-          group.add(makePoints(cloud, hypothesis));
+          const obj = makePoints(cloud, hypothesis, sprite);
+          group.add(obj);
           group.visible = hypothesis ? layersRef.current.mono : layersRef.current.points;
+          if (!hypothesis && cloud.count >= 500 && obj.userData.robustBox) {
+            applyFrame(obj.userData.robustBox.center, obj.userData.robustBox.diag);
+          }
         })
         .catch(() => undefined);
     };
     const diag = scene.points.diagonal || 1;
 
     // MapAnything: its own prediction of the same scene, aligned onto the solved
-    // camera track. Tinted and semi-transparent; only shown on request.
+    // camera track. Rendered with real RGB colors so surfaces stay legible.
     if (scene.mapanything?.status === "ok" && mapanythingUrl) {
       fetchCloud(mapanythingUrl)
         .then((cloud) => {
           if (cancelled) return;
-          const col = cloud.col.slice();
-          for (let i = 0; i < cloud.count; i++) {
-            col[i * 3] = col[i * 3] * 0.5 + 0.35 * 0.5;
-            col[i * 3 + 1] = col[i * 3 + 1] * 0.5 + 0.44 * 0.5;
-            col[i * 3 + 2] = col[i * 3 + 2] * 0.5 + 0.58 * 0.5;
-          }
-          st.mapAnythingGroup.add(makePoints({ ...cloud, col }, true));
+          const obj = makePoints(cloud, true, sprite);
+          st.mapAnythingGroup.add(obj);
           st.mapAnythingGroup.visible = layersRef.current.mapanything;
+          if (layersRef.current.mapanything && scene.points.count < 5000 && obj.userData.robustBox) {
+            applyFrame(obj.userData.robustBox.center, obj.userData.robustBox.diag);
+          }
         })
         .catch(() => undefined);
     }
@@ -267,7 +346,7 @@ export default function Viewer3D({
             painted[index * 3 + 1] = coloured.g;
             painted[index * 3 + 2] = coloured.b;
           }
-          st.semanticGroup.add(makePoints({ ...cloud, col: painted }, false));
+          st.semanticGroup.add(makePoints({ ...cloud, col: painted }, false, sprite));
           st.semanticGroup.visible = layersRef.current.ptv3;
         })
         .catch(() => undefined);
@@ -301,6 +380,7 @@ export default function Viewer3D({
 
     return () => {
       cancelled = true;
+      sprite.dispose();
     };
   }, [pointsUrl, monoDepthUrl, mapanythingUrl, ptv3LabelsUrl, projectId, scene]);
 
@@ -394,19 +474,56 @@ export default function Viewer3D({
     st.cameraGroup.visible = layers.cameras;
     st.objectGroup.visible = layers.objects;
 
-    // frame the reconstruction once
+    // frame the reconstruction once (refined automatically when cloud buffers load)
     const lo = w2t(scene.points.bounds_min);
     const hi = w2t(scene.points.bounds_max);
     const center = lo.clone().add(hi).multiplyScalar(0.5);
+    frameRef.current = { center: center.clone(), diag };
     st.controls.target.copy(center);
     st.camera.position.copy(center.clone().add(new THREE.Vector3(diag * 0.6, diag * 0.55, diag * 0.6)));
     st.camera.near = Math.max(diag / 5000, 0.001);
-    st.camera.far = diag * 60;
+    st.camera.far = Math.max(diag * 60, 50);
     st.camera.updateProjectionMatrix();
     st.controls.update();
     st.grid.position.copy(center);
     st.grid.scale.setScalar(diag / 80);
   }, [scene]);
+
+  useEffect(() => {
+    const st = stateRef.current;
+    if (!st.renderer || !st.sceneObj) return;
+    const bg = darkBg ? 0x111317 : 0xfbfbf9;
+    st.renderer.setClearColor(bg, 1);
+    st.sceneObj.fog = new THREE.FogExp2(bg, 0.0005);
+    if (st.grid) {
+      const mats = Array.isArray(st.grid.material) ? st.grid.material : [st.grid.material];
+      mats.forEach((m: any) => {
+        if (m) m.color?.setHex(darkBg ? 0x262a33 : 0xd8d8d1);
+      });
+    }
+  }, [darkBg]);
+
+  useEffect(() => {
+    const st = stateRef.current;
+    if (!st.pointsGroup) return;
+    for (const g of [st.pointsGroup, st.monoGroup, st.mapAnythingGroup, st.semanticGroup]) {
+      g?.children?.forEach((c: any) => {
+        if (c.material && typeof c.userData?.baseSize === "number") {
+          c.material.size = c.userData.baseSize * pointScale;
+        }
+      });
+    }
+  }, [pointScale]);
+
+  useEffect(() => {
+    const st = stateRef.current;
+    if (!resetSignal || !st.controls || !st.camera || !frameRef.current) return;
+    const { center, diag } = frameRef.current;
+    st.controls.target.copy(center);
+    st.camera.position.copy(center.clone().add(new THREE.Vector3(diag * 0.55, diag * 0.45, diag * 0.65)));
+    st.camera.updateProjectionMatrix();
+    st.controls.update();
+  }, [resetSignal]);
 
   // ---- layer + selection reactivity
   useEffect(() => {

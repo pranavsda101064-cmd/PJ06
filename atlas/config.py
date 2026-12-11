@@ -52,6 +52,8 @@ class Settings:
     allow_ptv3: bool
     ptv3_python: str
     ptv3_weights: str
+    allow_3dgs: bool
+    gsplat_python: str
     host: str
     port: int
     max_upload_mb: int
@@ -111,6 +113,8 @@ def get_settings() -> Settings:
         allow_ptv3=_bool("ATLAS_PTV3", False),
         ptv3_python=ptv3_python,
         ptv3_weights=ptv3_weights,
+        allow_3dgs=_bool("ATLAS_3DGS", False),
+        gsplat_python=os.environ.get("ATLAS_GSPLAT_PY", os.environ.get("ATLAS_PYTHON", "")),
         host=os.environ.get("ATLAS_HOST", "127.0.0.1"),
         port=int(os.environ.get("ATLAS_PORT", "8000")),
         max_upload_mb=int(os.environ.get("ATLAS_MAX_UPLOAD_MB", "512")),

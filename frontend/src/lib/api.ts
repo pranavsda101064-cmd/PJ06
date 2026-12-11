@@ -162,6 +162,17 @@ export type Scene = {
     points_ply?: string | null;
     note?: string;
   } | null;
+  gaussian_splatting?: {
+    status: string;
+    reason?: string;
+    engine?: string;
+    model_path?: string | null;
+    ply_path?: string | null;
+    metrics?: { psnr_mean?: number; ssim_proxy_mean?: number; gaussians?: number; iterations?: number; duration_s?: number };
+    report?: { gaussian_count?: number };
+    representation?: string;
+    is_measured_geometry?: boolean;
+  } | null;
   unregistered_images?: string[];
   mesh_ply?: string | null;
   perception?: Record<string, unknown>;
@@ -282,11 +293,11 @@ export const api = {
   images: (projectId: string) => req<ImageRow[]>("/api/projects/" + projectId + "/images"),
   quality: (projectId: string) =>
     req<{ job_id: string }>("/api/projects/" + projectId + "/quality", { method: "POST" }),
-  reconstruct: (projectId: string, preset: string) =>
+  reconstruct: (projectId: string, preset: string, overrides: Record<string, any> = {}) =>
     req<{ job_id: string; run_id: string }>("/api/projects/" + projectId + "/reconstructions", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ preset, overrides: {} }),
+      body: JSON.stringify({ preset, overrides }),
     }),
   perception: (projectId: string, prompts: string[]) =>
     req<{ job_id: string }>("/api/projects/" + projectId + "/perception", {
@@ -301,6 +312,8 @@ export const api = {
   monoDepthUrl: (projectId: string) => "/api/projects/" + projectId + "/scene/mono_depth.bin",
   mapanythingUrl: (projectId: string) => "/api/projects/" + projectId + "/scene/mapanything.bin",
   ptv3LabelsUrl: (projectId: string) => "/api/projects/" + projectId + "/scene/ptv3_labels.bin",
+  gaussiansPlyUrl: (projectId: string) => "/api/projects/" + projectId + "/scene/gaussians.ply",
+  gaussiansMeta: (projectId: string) => req<any>("/api/projects/" + projectId + "/scene/gaussians/meta.json"),
   meshUrl: (projectId: string) => "/api/projects/" + projectId + "/scene/mesh.ply",
   models: () => req<any[]>("/api/models"),
   run: (id: string) => req<any>("/api/runs/" + id),
