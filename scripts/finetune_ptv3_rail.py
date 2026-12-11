@@ -147,7 +147,8 @@ def evaluate(model, head, loader, device, num_classes):
         for b in loader:
             point={'coord':b['coord'].to(device),'feat':b['feat'].to(device),'offset':b['offset'].to(device),'grid_size':0.02}
             out=model(point)
-            logits=head(out['feat'] if isinstance(out,dict) else out.feat)
+            feat = out['feat'] if isinstance(out,dict) else out.feat
+            logits=head(feat.float())
             pred=logits.argmax(-1).cpu().numpy(); y=b['label'].numpy()
             pred=pred[:len(y)]
             m=(y>=0)&(y<num_classes)
@@ -219,9 +220,9 @@ def main():
             with torch.amp.autocast('cuda', enabled=(device=='cuda')):
                 out=model(point)
                 feat=out['feat'] if isinstance(out,dict) else out.feat
-                logits=head(feat)
+                logits=head(feat.float())
                 y=b['label'].to(device)[:logits.shape[0]]
-                loss=torch.nn.functional.cross_entropy(logits, y, ignore_index=-1)
+                loss=torch.nn.functional.cross_entropy(logits.float(), y, ignore_index=-1)
             scaler.scale(loss).backward(); scaler.step(opt); scaler.update()
             total_loss += float(loss.item()); n+=1
         metrics={'epoch':epoch,'train_loss': total_loss/max(1,n)}
