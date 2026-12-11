@@ -1,4 +1,4 @@
-# runtime data (never committed)
+﻿# runtime data (never committed)
 data/
 data*/
 *.db
@@ -36,4 +36,11 @@ D:/datasets/
 *.safetensors
 *.onnx
 wandb/
+
+
+# local smoke artifacts
+docs/_gs_smoke/
+docs/_gs_smoke_cuda/
+docs/_gs_smoke_cuda2/
+
 
