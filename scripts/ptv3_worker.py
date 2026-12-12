@@ -136,10 +136,14 @@ def main() -> None:
             # Record which input points were labelled so the caller can attach the
             # labels to exactly those rows instead of guessing an ordering.
             pick = np.arange(len(xyz), dtype=np.int64)
-        # PTv3 wants a scene-scale frame; centre and unit-normalise for stability.
-        centre = xyz.mean(axis=0)
-        scale = float(np.linalg.norm(xyz - centre, axis=1).max()) or 1.0
-        coords = ((xyz - centre) / scale).astype(np.float32)
+        # PTv3 wants a scene-scale frame; centre on median and normalise by p98 radius
+        # so a stray outlier never crushes the whole cloud into a single voxel.
+        centre = np.median(xyz, axis=0)
+        dists = np.linalg.norm(xyz - centre, axis=1)
+        scale = float(np.percentile(dists, 98)) if len(dists) > 10 else float(dists.max() if len(dists) else 1.0)
+        if scale < 1e-6:
+            scale = float(dists.max()) or 1.0
+        coords = np.clip((xyz - centre) / scale, -2.0, 2.0).astype(np.float32)
         rgb = ((colours.astype(np.float32) / 255.0) - 0.5).astype(np.float32)
         # PTv3 with in_channels=6 takes position and colour concatenated.
         feats = np.concatenate([coords, rgb], axis=1).astype(np.float32)

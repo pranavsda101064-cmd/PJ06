@@ -44,6 +44,40 @@ def _db() -> Path:
     return get_settings().db_path
 
 
+def _assess_reconstruction_validity(
+    registered: int,
+    sparse_points: int,
+    spread: float,
+    is_measured_dense: bool,
+    dense_published: int,
+) -> dict[str, Any]:
+    """Evaluate ATLAS scene validity so invalid runs fail before heavy GPU layers."""
+    collapsed = registered > 1 and spread < MIN_SPREAD_RATIO
+    dense_poor = bool(is_measured_dense) and dense_published < 500
+    sparse_valid = (
+        registered >= MIN_REGISTERED_IMAGES
+        and sparse_points >= MIN_SPARSE_POINTS
+        and not collapsed
+    )
+    valid = sparse_valid and not dense_poor
+    reasons: list[str] = []
+    if registered < MIN_REGISTERED_IMAGES:
+        reasons.append(f"registered={registered} (< {MIN_REGISTERED_IMAGES})")
+    if sparse_points < MIN_SPARSE_POINTS:
+        reasons.append(f"sparse_points={sparse_points} (< {MIN_SPARSE_POINTS})")
+    if collapsed:
+        reasons.append(f"collapsed spread_ratio={spread:.6f}")
+    if dense_poor:
+        reasons.append(f"dense_points={dense_published} (< 500)")
+    return {
+        "valid": valid,
+        "sparse_valid": sparse_valid,
+        "collapsed": collapsed,
+        "dense_poor": dense_poor,
+        "reason": "; ".join(reasons) if reasons else "ok",
+    }
+
+
 def _run_log(run_id: str, stage: str, message: str, level: str = "info") -> None:
     with db.session(_db()) as conn:
         db.insert(conn, "reconstruction_logs", {
@@ -287,10 +321,14 @@ def run_reconstruction_job(ctx: JobContext, project_id: str, run_id: str, config
     else:
         points, colors, source = model.points.astype(np.float32), model.colors, "sparse_sfm"
         _run_log(run_id, "geometry", f"dense MVS unavailable: {result.get('dense_reason', 'not run')}", "warning")
-        # Sparse only. Fill out the surface SfM did prove, so the viewer is legible.
-        # This is densification, not stereo: the label changes to densified_sparse
-        # because the points are interpolated, never presented as photographed depth.
-        if len(model.points) >= 20:
+        # Sparse only. Fill out the surface SfM did prove, so the viewer is legible,
+        # unless sparse SfM itself already failed the minimum validity gate.
+        sparse_spread_pre = densify.spread_ratio(model.points, [im.center() for im in model.images.values()])
+        if (
+            len(model.images) >= MIN_REGISTERED_IMAGES
+            and len(model.points) >= MIN_SPARSE_POINTS
+            and not (len(model.images) > 1 and sparse_spread_pre < MIN_SPREAD_RATIO)
+        ):
             ctx.progress("geometry", 0.89, f"densifying {len(model.points)} proven points")
             # The densifier needs the images where they were at solve time.
             dense_points, dense_colors, dense_notes = densify.densify(
@@ -328,9 +366,9 @@ def run_reconstruction_job(ctx: JobContext, project_id: str, run_id: str, config
     # Trim extreme stray triangulations using robust bounds so one outlier never
     # blows up voxel sizing or camera framing.
     if source == "dense_mvs":
-        points, colors, trimmed = densify.trim_outliers(points, colors, points, percentile=98.5)
+        points, colors, trimmed = densify.trim_outliers(points, colors, points, percentile=95.0)
     else:
-        points, colors, trimmed = densify.trim_outliers(points, colors, model.points)
+        points, colors, trimmed = densify.trim_outliers(points, colors, model.points, percentile=95.0)
     if trimmed:
         _run_log(run_id, "geometry", f"dropped {trimmed} point(s) far from the proven cloud")
     stats_robust = pc.robust_bounds(points)
@@ -348,10 +386,38 @@ def run_reconstruction_job(ctx: JobContext, project_id: str, run_id: str, config
     blob, packed = pc.pack_for_browser(filt_pts, filt_cols, get_settings().max_frontend_points)
     (scene / "points.bin").write_bytes(blob)
 
+    # Validate before expensive GPU downstream layers (MonoDepth, MapAnything, PTv3,
+    # 30k-step 3DGS) so a failed/sparse SfM run rejects immediately instead of burning
+    # several minutes training splats on an invalid cloud.
+    registered = len(model.images)
+    sparse_points = int(model.points.shape[0])
+    spread = densify.spread_ratio(model.points, [im.center() for im in model.images.values()])
+    is_measured_dense = source == "dense_mvs"
+    dense_published = int(((result.get("dense_report") or {}).get("published_points")) or (len(points) if is_measured_dense else 0))
+    validity = _assess_reconstruction_validity(
+        registered=registered,
+        sparse_points=sparse_points,
+        spread=spread,
+        is_measured_dense=is_measured_dense,
+        dense_published=dense_published,
+    )
+    valid = bool(validity["valid"])
+    collapsed = bool(validity["collapsed"])
+    dense_poor = bool(validity["dense_poor"])
+    if not valid:
+        _run_log(
+            run_id,
+            "validation",
+            f"skipping MonoDepth/MapAnything/PTv3/3DGS because reconstruction failed validation ({validity['reason']})",
+            "warning",
+        )
+
     # ---- monocular depth hypothesis layer (never merged into the main cloud)
     mono = mono_depth.MonoDepthResult("disabled", "mono_depth='off'")
     mono_rel = None
-    if getattr(config, "mono_depth", "off") != "off":
+    if not valid and getattr(config, "mono_depth", "off") != "off":
+        mono = mono_depth.MonoDepthResult("skipped", f"skipped: {validity['reason']}")
+    elif getattr(config, "mono_depth", "off") != "off":
         settings = get_settings()
         if not settings.allow_mono_depth:
             mono = mono_depth.MonoDepthResult("disabled", "ATLAS_MONO_DEPTH is not enabled")
@@ -401,7 +467,9 @@ def run_reconstruction_job(ctx: JobContext, project_id: str, run_id: str, config
     # ---- MapAnything metric layer (independent prediction, never merged)
     mapanything_rel = None
     mapanything_layer = mapanything.MapAnythingResult("disabled", "mapanything='off'")
-    if getattr(config, "mapanything", "off") != "off":
+    if not valid and getattr(config, "mapanything", "off") != "off":
+        mapanything_layer = mapanything.MapAnythingResult("skipped", f"skipped: {validity['reason']}")
+    elif getattr(config, "mapanything", "off") != "off":
         settings_ma = get_settings()
         if not settings_ma.allow_mapanything:
             mapanything_layer = mapanything.MapAnythingResult(
@@ -452,7 +520,9 @@ def run_reconstruction_job(ctx: JobContext, project_id: str, run_id: str, config
     ptv3_rel = None
     ptv3_labels_rel = None
     ptv3_layer = ptv3.Ptv3Result("disabled", "ptv3='off'")
-    if getattr(config, "ptv3", "off") != "off":
+    if not valid and getattr(config, "ptv3", "off") != "off":
+        ptv3_layer = ptv3.Ptv3Result("skipped", f"skipped: {validity['reason']}")
+    elif getattr(config, "ptv3", "off") != "off":
         settings_ptv3 = get_settings()
         if not settings_ptv3.allow_ptv3:
             ptv3_layer = ptv3.Ptv3Result("disabled", "ATLAS_PTV3 is not enabled")
@@ -467,13 +537,21 @@ def run_reconstruction_job(ctx: JobContext, project_id: str, run_id: str, config
                 ),
             )
             if ptv3_layer.status == "ok" and len(ptv3_layer.labels):
-                # Index-addressed labels: the worker may subsample, so store the
-                # exact row indices it labelled rather than assuming an order.
+                # Index-addressed labels: interleaved (int64 index + int16 class id),
+                # matching label_layout and Viewer3D. Remap if points.bin was strided.
+                max_fe = max(1, int(get_settings().max_frontend_points))
+                stride_fe = int(np.ceil(len(filt_pts) / max_fe)) if len(filt_pts) > max_fe else 1
+                lbl_idx = ptv3_layer.indices.astype(np.int64)
+                lbl_cls = ptv3_layer.labels.astype(np.int16)
+                if stride_fe > 1:
+                    on_fe = (lbl_idx % stride_fe) == 0
+                    lbl_idx = lbl_idx[on_fe] // stride_fe
+                    lbl_cls = lbl_cls[on_fe]
                 labels_file = scene / "ptv3_labels.bin"
-                labels_file.write_bytes(
-                    ptv3_layer.indices.astype(np.int64).tobytes()
-                    + ptv3_layer.labels.astype(np.int16).tobytes()
-                )
+                label_blob = np.empty(len(lbl_idx), dtype=[("idx", "<i8"), ("cls", "<i2")])
+                label_blob["idx"] = lbl_idx
+                label_blob["cls"] = lbl_cls
+                labels_file.write_bytes(label_blob.tobytes())
                 ptv3_labels_rel = storage.rel_to_data_root(labels_file)
                 labelled_ply = scene / "ptv3_semantics.ply"
                 mapped = np.zeros((len(filt_pts),), dtype=np.int16)
@@ -515,7 +593,9 @@ def run_reconstruction_job(ctx: JobContext, project_id: str, run_id: str, config
     gaussian = {"status": "disabled", "reason": "gaussian_splatting='off'"}
     if getattr(config, "gaussian_splatting", "off") == "auto":
         config.gaussian_splatting = "on" if get_settings().allow_3dgs else "off"
-    if getattr(config, "gaussian_splatting", "off") != "off":
+    if not valid and getattr(config, "gaussian_splatting", "off") != "off":
+        gaussian = {"status": "skipped", "reason": f"skipped: {validity['reason']}"}
+    elif getattr(config, "gaussian_splatting", "off") != "off":
         settings_gs = get_settings()
         if not settings_gs.allow_3dgs:
             gaussian = {"status": "disabled", "reason": "ATLAS_3DGS is not enabled"}
@@ -525,7 +605,7 @@ def run_reconstruction_job(ctx: JobContext, project_id: str, run_id: str, config
                 ctx.progress("gaussian_splatting", 0.97, "training 3D Gaussian Splatting (appearance layer)")
                 gs_out = run_gaussian_splatting(
                     model,
-                    result.get("images_dir") or image_dir,
+                    Path(result.get("images_dir") or image_dir),
                     scene / "gaussians",
                     GaussianSplatConfig(
                         enabled=True,
@@ -535,6 +615,8 @@ def run_reconstruction_job(ctx: JobContext, project_id: str, run_id: str, config
                         max_gaussians=int(getattr(config, "gs_max_gaussians", 500000)),
                     ),
                     on_progress=lambda stage, frac, message: ctx.progress(stage, 0.97 + 0.02 * frac, message),
+                    init_points=filt_pts if is_measured_dense else None,
+                    init_colors=filt_cols if is_measured_dense else None,
                 )
                 gaussian = gs_out.manifest()
                 if gs_out.ply_path and Path(gs_out.ply_path).exists():
@@ -562,20 +644,7 @@ def run_reconstruction_job(ctx: JobContext, project_id: str, run_id: str, config
     db_stats: dict[str, Any] = {}
     if engine_used == "colmap_cli":
         db_stats = ColmapCliReconstructor().read_database_stats(work_root / "database.db")
-    registered = len(model.images)
-    sparse_points = int(model.points.shape[0])
-    # A run can register every camera and still collapse the geometry into a dot.
-    # Measured against where the cameras stood, that is a failed solve, not a scene.
-    spread = densify.spread_ratio(model.points, [im.center() for im in model.images.values()])
-    collapsed = registered > 1 and spread < MIN_SPREAD_RATIO
     has_gs = isinstance(gaussian, dict) and gaussian.get('status') == 'ok' and int(gaussian.get('gaussian_count') or 0) > 0
-    dense_poor = bool(is_measured_dense) and dense_published < 500
-    valid = (
-        registered >= MIN_REGISTERED_IMAGES
-        and sparse_points >= MIN_SPARSE_POINTS
-        and not collapsed
-        and (not dense_poor)
-    )
     if not valid and collapsed:
         _run_log(run_id, "geometry", f"invalid: geometry collapsed (spread_ratio={spread:.6f}); keep captures with overlap/parallax", "warning")
     if has_gs and not is_measured_dense:
@@ -713,6 +782,13 @@ def run_reconstruction_job(ctx: JobContext, project_id: str, run_id: str, config
         _run_log(run_id, "validation",
                  f"geometry collapsed: points span {spread:.4f} of the camera track", "error")
     if not valid:
+        low_reg_hint = ""
+        if len(images) >= 8 and registered <= max(4, len(images) // 4):
+            low_reg_hint = (
+                f" - only {registered}/{len(images)} frames aligned (common with pass-by "
+                "clips or moving targets against static backgrounds; use a slower walkaround "
+                "around a stationary subject with closer frame overlap)"
+            )
         raise ReconstructionError(
             "validation",
             f"reconstruction rejected: {registered} registered images (need >= {MIN_REGISTERED_IMAGES}), "
@@ -722,7 +798,7 @@ def run_reconstruction_job(ctx: JobContext, project_id: str, run_id: str, config
                 "moving, so there is no parallax to fix depth. Walk past the subject "
                 "instead of turning on the spot."
                 if collapsed
-                else ""
+                else low_reg_hint
             ),
         )
 
@@ -737,7 +813,17 @@ def run_perception_job(ctx: JobContext, project_id: str, run_id: str, prompts: l
         run = db.query_one(conn, "SELECT * FROM reconstruction_runs WHERE id = ?", (run_id,))
         scene_rows = db.query_all(conn, "SELECT * FROM scene_versions WHERE run_id = ?", (run_id,))
         poses = db.query_all(conn, "SELECT * FROM camera_poses WHERE run_id = ? AND registered = 1", (run_id,))
-        images = {i["original_name"]: i for i in db.query_all(conn, "SELECT * FROM image_assets WHERE project_id = ?", (project_id,))}
+        asset_rows = db.query_all(conn, "SELECT * FROM image_assets WHERE project_id = ?", (project_id,))
+        # Clear any prior perception outputs for this run so re-running doesn't duplicate rows.
+        obs_ids = [r["id"] for r in db.query_all(conn, "SELECT id FROM object_observations WHERE run_id = ?", (run_id,))]
+        for oid in obs_ids:
+            conn.execute("DELETE FROM semantic_masks WHERE observation_id = ?", (oid,))
+        conn.execute("DELETE FROM object_observations WHERE run_id = ?", (run_id,))
+        conn.execute("DELETE FROM spatial_objects WHERE project_id = ? AND run_id = ?", (project_id, run_id))
+        conn.execute("DELETE FROM spatial_relationships WHERE project_id = ?", (project_id,))
+    images_by_id = {i["id"]: i for i in asset_rows}
+    images_by_stored = {Path(i["stored_path"]).name: i for i in asset_rows if i.get("stored_path")}
+    images_by_orig = {i["original_name"]: i for i in asset_rows}
     if not run or not scene_rows:
         raise ValueError("perception needs a valid reconstruction for this run")
     if not poses:
@@ -758,12 +844,21 @@ def run_perception_job(ctx: JobContext, project_id: str, run_id: str, prompts: l
     points = read_ply(scene / "points.ply").points
 
     observations: list[Observation] = []
-    image_rows = [p for p in poses if p["image_name"] in images][:max_images]
-    for idx, pose in enumerate(image_rows):
+    matched_rows: list[tuple[dict[str, Any], dict[str, Any]]] = []
+    for pose in poses:
+        asset = (
+            images_by_id.get(pose.get("image_id"))
+            or images_by_stored.get(pose["image_name"])
+            or images_by_orig.get(pose["image_name"])
+        )
+        if asset is not None:
+            matched_rows.append((pose, asset))
+        if len(matched_rows) >= max_images:
+            break
+    for idx, (pose, asset) in enumerate(matched_rows):
         ctx.raise_if_cancelled("perception")
-        asset = images[pose["image_name"]]
         path = image_abs_path(asset)
-        ctx.progress("perception", 0.05 + 0.55 * idx / max(1, len(image_rows)), f"detecting in {pose['image_name']}")
+        ctx.progress("perception", 0.05 + 0.55 * idx / max(1, len(matched_rows)), f"detecting in {asset['original_name']}")
         try:
             detections = detector.detect(path, prompts, threshold=0.25)
         except Exception as exc:
@@ -898,4 +993,5 @@ def start_perception_job(project_id: str, run_id: str, prompts: list[str], max_i
     ctx = job_runner.create_job(project_id, "perception", run_id=run_id)
     job_runner.submit(ctx, lambda c: run_perception_job(c, project_id, run_id, prompts, max_images))
     return ctx.job_id
+
 

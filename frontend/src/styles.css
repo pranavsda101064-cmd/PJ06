@@ -65,8 +65,8 @@ button { font: inherit; color: inherit; }
 .app { display: flex; flex-direction: column; height: 100%; }
 
 .topbar {
-  display: flex; align-items: center; gap: 28px;
-  padding: 0 20px; height: 52px;
+  display: flex; align-items: center; flex-wrap: wrap; gap: 8px 18px;
+  padding: 8px 20px; min-height: 52px;
   background: var(--bg);
   border-bottom: 1px solid var(--text);          /* ledger double rule */
   box-shadow: 0 3px 0 -2px var(--line);
@@ -74,7 +74,7 @@ button { font: inherit; color: inherit; }
 }
 .brand {
   display: flex; align-items: baseline; gap: 10px; cursor: pointer;
-  padding: 6px 0; flex: none;
+  padding: 4px 0; flex: none;
 }
 .brand-mark {
   font-family: var(--mono); font-weight: 600; font-size: 15px;
@@ -86,7 +86,7 @@ button { font: inherit; color: inherit; }
   text-transform: uppercase; color: var(--muted);
 }
 
-.crumbs { display: flex; align-items: center; gap: 2px; flex: 1; min-width: 0; }
+.crumbs { display: flex; align-items: center; flex-wrap: wrap; gap: 2px; flex: 1 1 260px; min-width: 0; }
 .crumb {
   background: none; border: 0; padding: 5px 9px; border-radius: var(--radius);
   color: var(--muted); cursor: pointer; font-size: 13px; white-space: nowrap;
@@ -98,7 +98,7 @@ button { font: inherit; color: inherit; }
 }
 .sep { color: var(--line-strong); font-family: var(--mono); }
 
-.caps { display: flex; gap: 6px; flex: none; }
+.caps { display: flex; flex-wrap: wrap; gap: 6px; flex: 0 1 auto; min-width: 0; }
 
 /* status pills — colour + word, never colour alone */
 .pill {

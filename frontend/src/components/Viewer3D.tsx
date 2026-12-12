@@ -2,12 +2,7 @@ import { useEffect, useRef } from "react";
 import * as THREE from "three";
 import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
 import { Scene, classColor } from "../lib/api";
-
-// COLMAP world (right-handed, arbitrary orientation) -> three.js (Y-up).
-// three.x = world.x, three.y = world.z, three.z = -world.y
-function w2t(v: number[]): THREE.Vector3 {
-  return new THREE.Vector3(v[0], v[2], -v[1]);
-}
+import { buildWorldBasis, worldToThree } from "../lib/coords";
 
 function makeDiscSprite(): THREE.CanvasTexture {
   const size = 32;
@@ -29,30 +24,57 @@ function makeDiscSprite(): THREE.CanvasTexture {
   return tex;
 }
 
-function robustCloudBox(pos: Float32Array): { center: THREE.Vector3; diag: number } {
+function robustCloudBox(pos: Float32Array): { center: THREE.Vector3; diag: number; floorY: number } {
   const n = Math.floor(pos.length / 3);
   if (n < 4) {
-    return { center: new THREE.Vector3(), diag: 1 };
+    return { center: new THREE.Vector3(), diag: 1, floorY: 0 };
   }
   const stride = Math.max(1, Math.floor(n / 4096));
   const xs: number[] = [];
   const ys: number[] = [];
   const zs: number[] = [];
   for (let i = 0; i < n; i += stride) {
-    xs.push(pos[i * 3]);
-    ys.push(pos[i * 3 + 1]);
-    zs.push(pos[i * 3 + 2]);
+    const x = pos[i * 3];
+    const y = pos[i * 3 + 1];
+    const z = pos[i * 3 + 2];
+    if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(z)) continue;
+    xs.push(x);
+    ys.push(y);
+    zs.push(z);
+  }
+  if (xs.length < 4) {
+    return { center: new THREE.Vector3(), diag: 1, floorY: 0 };
   }
   xs.sort((a, b) => a - b);
   ys.sort((a, b) => a - b);
   zs.sort((a, b) => a - b);
-  const loIdx = Math.floor(xs.length * 0.02);
-  const hiIdx = Math.min(xs.length - 1, Math.ceil(xs.length * 0.98));
-  const lo = new THREE.Vector3(xs[loIdx], ys[loIdx], zs[loIdx]);
-  const hi = new THREE.Vector3(xs[hiIdx], ys[hiIdx], zs[hiIdx]);
+  // Use Tukey IQR fences clamped within p5..p95 so even a 10% detached
+  // outlier cluster cannot pull the camera center into empty air.
+  const axisRange = (arr: number[]): [number, number] => {
+    const m = arr.length;
+    const p5 = arr[Math.floor(m * 0.05)];
+    const p25 = arr[Math.floor(m * 0.25)];
+    const p75 = arr[Math.min(m - 1, Math.ceil(m * 0.75))];
+    const p95 = arr[Math.min(m - 1, Math.ceil(m * 0.95))];
+    const iqr = p75 - p25;
+    if (iqr > 1e-6) {
+      const fenceLo = p25 - 1.5 * iqr;
+      const fenceHi = p75 + 1.5 * iqr;
+      const lo = Math.max(arr[0], fenceLo);
+      const hi = Math.min(arr[m - 1], fenceHi);
+      if (hi > lo) return [lo, hi];
+    }
+    return [p5, p95];
+  };
+  const [xLo, xHi] = axisRange(xs);
+  const [yLo, yHi] = axisRange(ys);
+  const [zLo, zHi] = axisRange(zs);
+  const lo = new THREE.Vector3(xLo, yLo, zLo);
+  const hi = new THREE.Vector3(xHi, yHi, zHi);
   return {
     center: lo.clone().add(hi).multiplyScalar(0.5),
     diag: Math.max(lo.distanceTo(hi), 1e-3),
+    floorY: yLo,
   };
 }
 
@@ -72,9 +94,9 @@ type Layers = {
 // first entry and "other" the last. Muted on purpose: a class fill has to read
 // as a hint, not as a confident detection.
 const LABEL_COLOURS = [
-  0x8d97a5, 0xc7a97a, 0xb4bb86, 0xa88fa8, 0x6f8fa6, 0x9f9fc8, 0xc2b8a3, 0x9fb4a2,
-  0x7fa8c0, 0x7f8ea8, 0xd0b3a0, 0xa9c1c9, 0xc9a7a7, 0xbcc4a8, 0x9aa89c, 0xd6c3a1,
-  0x8fa3a5, 0xb0a6b8, 0x9db0b8, 0x9a9a94,
+  0x5ea2d7, 0xe09f5a, 0x7bc96f, 0xc77dff, 0x4cc9f0, 0xf77f00, 0xf9c74f, 0x90be6d,
+  0x43aa8b, 0x577590, 0xf94144, 0xf3722c, 0xf8961e, 0x4d908e, 0x277da1, 0xb5838d,
+  0x6d6875, 0xa3b18a, 0x98c1d9, 0x8d99ae,
 ];
 
 export default function Viewer3D({
@@ -114,7 +136,7 @@ export default function Viewer3D({
   layersRef.current = layers;
   const pointScaleRef = useRef(pointScale);
   pointScaleRef.current = pointScale;
-  const frameRef = useRef<{ center: THREE.Vector3; diag: number } | null>(null);
+  const frameRef = useRef<{ center: THREE.Vector3; diag: number; floorY?: number } | null>(null);
 
   // ---- one-time engine setup
   useEffect(() => {
@@ -214,6 +236,7 @@ export default function Viewer3D({
     clearGroup(st.semanticGroup);
 
     type Loaded = { pos: Float32Array; col: Float32Array; count: number };
+    const basis = buildWorldBasis(scene);
 
     const fetchCloud = (url: string) =>
       fetch(url)
@@ -227,23 +250,20 @@ export default function Viewer3D({
           const pos = new Float32Array(count * 3);
           const col = new Float32Array(count * 3);
           const dv = new DataView(buf);
+          const rx = basis.right.x, ry = basis.right.y, rz = basis.right.z;
+          const ux = basis.up.x, uy = basis.up.y, uz = basis.up.z;
+          const fx = basis.forward.x, fy = basis.forward.y, fz = basis.forward.z;
           for (let i = 0; i < count; i++) {
             const o = i * stride;
-            pos[i * 3] = dv.getFloat32(o, true);
-            pos[i * 3 + 1] = dv.getFloat32(o + 4, true);
-            pos[i * 3 + 2] = dv.getFloat32(o + 8, true);
+            const x = dv.getFloat32(o, true);
+            const y = dv.getFloat32(o + 4, true);
+            const z = dv.getFloat32(o + 8, true);
+            pos[i * 3] = rx * x + ry * y + rz * z;
+            pos[i * 3 + 1] = ux * x + uy * y + uz * z;
+            pos[i * 3 + 2] = -(fx * x + fy * y + fz * z);
             col[i * 3] = dv.getUint8(o + 12) / 255;
             col[i * 3 + 1] = dv.getUint8(o + 13) / 255;
             col[i * 3 + 2] = dv.getUint8(o + 14) / 255;
-          }
-          // Convert to three.js axes in place.
-          for (let i = 0; i < count; i++) {
-            const x = pos[i * 3];
-            const y = pos[i * 3 + 1];
-            const z = pos[i * 3 + 2];
-            pos[i * 3] = x;
-            pos[i * 3 + 1] = z;
-            pos[i * 3 + 2] = -y;
           }
           return { pos, col, count };
         });
@@ -252,15 +272,14 @@ export default function Viewer3D({
       const geo = new THREE.BufferGeometry();
       geo.setAttribute("position", new THREE.BufferAttribute(cloud.pos, 3));
       geo.setAttribute("color", new THREE.BufferAttribute(cloud.col, 3));
-      // Use robust p2..p98 diagonal so stray outliers never inflate point size.
       const rb = robustCloudBox(cloud.pos);
       const rDiag = rb.diag || diag;
       const perPoint = rDiag / Math.cbrt(Math.max(cloud.count, 1));
-      const baseSize = Math.max(rDiag / 3000, Math.min(rDiag / 480, perPoint * 1.15));
+      const baseSize = Math.max(rDiag / 700, Math.min(rDiag / 110, perPoint * 1.8));
       const mat = new THREE.PointsMaterial({
         size: baseSize * pointScaleRef.current,
         map: sprite,
-        alphaTest: 0.25,
+        alphaTest: 0.08,
         vertexColors: true,
         sizeAttenuation: true,
         transparent: hypothesis,
@@ -272,15 +291,18 @@ export default function Viewer3D({
       return obj;
     };
 
-    const applyFrame = (center: THREE.Vector3, rDiag: number) => {
-      frameRef.current = { center: center.clone(), diag: rDiag };
+    const applyFrame = (center: THREE.Vector3, rDiag: number, floorY?: number) => {
+      frameRef.current = { center: center.clone(), diag: rDiag, floorY };
       st.controls.target.copy(center);
-      st.camera.position.copy(center.clone().add(new THREE.Vector3(rDiag * 0.55, rDiag * 0.45, rDiag * 0.65)));
+      st.camera.position.copy(center.clone().add(new THREE.Vector3(rDiag * 0.28, rDiag * 0.22, rDiag * 0.92)));
       st.camera.near = Math.max(rDiag / 5000, 0.001);
       st.camera.far = Math.max(rDiag * 60, 50);
       st.camera.updateProjectionMatrix();
       st.controls.update();
-      st.grid.position.copy(center);
+      if (st.sceneObj?.fog && st.sceneObj.fog instanceof THREE.FogExp2) {
+        st.sceneObj.fog.density = 0.00015 / Math.max(1, rDiag / 25);
+      }
+      st.grid.position.set(center.x, floorY ?? (center.y - rDiag * 0.2), center.z);
       st.grid.scale.setScalar(rDiag / 80);
     };
 
@@ -292,9 +314,10 @@ export default function Viewer3D({
           if (cancelled) return;
           const obj = makePoints(cloud, hypothesis, sprite);
           group.add(obj);
-          group.visible = hypothesis ? layersRef.current.mono : layersRef.current.points;
-          if (!hypothesis && cloud.count >= 500 && obj.userData.robustBox) {
-            applyFrame(obj.userData.robustBox.center, obj.userData.robustBox.diag);
+          const showPtv3 = layersRef.current.ptv3 && st.semanticGroup && st.semanticGroup.children.length > 0;
+          group.visible = hypothesis ? layersRef.current.mono : (layersRef.current.points && !showPtv3);
+          if (!hypothesis && cloud.count >= 50 && obj.userData.robustBox) {
+            applyFrame(obj.userData.robustBox.center, obj.userData.robustBox.diag, obj.userData.robustBox.floorY);
           }
         })
         .catch(() => undefined);
@@ -310,8 +333,8 @@ export default function Viewer3D({
           const obj = makePoints(cloud, true, sprite);
           st.mapAnythingGroup.add(obj);
           st.mapAnythingGroup.visible = layersRef.current.mapanything;
-          if (layersRef.current.mapanything && scene.points.count < 5000 && obj.userData.robustBox) {
-            applyFrame(obj.userData.robustBox.center, obj.userData.robustBox.diag);
+          if (layersRef.current.mapanything && scene.points.count < 500 && obj.userData.robustBox) {
+            applyFrame(obj.userData.robustBox.center, obj.userData.robustBox.diag, obj.userData.robustBox.floorY);
           }
         })
         .catch(() => undefined);
@@ -326,28 +349,41 @@ export default function Viewer3D({
           if (cancelled) return;
           const entries = Math.floor(buf.byteLength / 10);
           const coloured = new THREE.Color();
-          const neutral = new THREE.Color(0x8f948e);
+          const neutral = new THREE.Color(0x6b7280);
           const view = new DataView(buf);
-          // A per-point colour attribute cannot carry opacity, so the look is
-          // mixed in the colour itself: unlabelled points fade towards the page
-          // background and only the labelled class keeps its own hue.
+          // Fade unlabelled points slightly toward neutral grey while keeping shape legible.
           const painted = cloud.col.slice();
           for (let i = 0; i < cloud.count; i++) {
-            painted[i * 3] = neutral.r;
-            painted[i * 3 + 1] = neutral.g;
-            painted[i * 3 + 2] = neutral.b;
+            painted[i * 3] = painted[i * 3] * 0.35 + neutral.r * 0.65;
+            painted[i * 3 + 1] = painted[i * 3 + 1] * 0.35 + neutral.g * 0.65;
+            painted[i * 3 + 2] = painted[i * 3 + 2] * 0.35 + neutral.b * 0.65;
           }
+          // Support both current interleaved (int64+int16)*N and legacy concatenated [int64*N][int16*N].
+          const looksConcatenated =
+            entries >= 2 &&
+            (view.getBigInt64(10, true) < 0n || view.getBigInt64(10, true) >= BigInt(cloud.count)) &&
+            view.getBigInt64(8, true) >= 0n &&
+            view.getBigInt64(8, true) < BigInt(cloud.count);
           for (let i = 0; i < entries; i++) {
-            const index = Number(view.getBigInt64(i * 10, true));
+            const index = looksConcatenated
+              ? Number(view.getBigInt64(i * 8, true))
+              : Number(view.getBigInt64(i * 10, true));
             if (index < 0 || index >= cloud.count) continue;
-            const label = view.getInt16(i * 10 + 8, true);
-            coloured.setHex(LABEL_COLOURS[label] ?? LABEL_COLOURS[LABEL_COLOURS.length - 1]);
+            const label = looksConcatenated
+              ? view.getInt16(entries * 8 + i * 2, true)
+              : view.getInt16(i * 10 + 8, true);
+            const hex = LABEL_COLOURS[((label % LABEL_COLOURS.length) + LABEL_COLOURS.length) % LABEL_COLOURS.length];
+            coloured.setHex(hex);
             painted[index * 3] = coloured.r;
             painted[index * 3 + 1] = coloured.g;
             painted[index * 3 + 2] = coloured.b;
           }
-          st.semanticGroup.add(makePoints({ ...cloud, col: painted }, false, sprite));
+          const semObj = makePoints({ ...cloud, col: painted }, false, sprite);
+          st.semanticGroup.add(semObj);
           st.semanticGroup.visible = layersRef.current.ptv3;
+          if (layersRef.current.ptv3) {
+            st.pointsGroup.visible = false;
+          }
         })
         .catch(() => undefined);
     }
@@ -371,7 +407,7 @@ export default function Viewer3D({
               roughness: 0.9,
             });
             const mesh = new THREE.Mesh(geo, material);
-            mesh.rotation.x = -Math.PI / 2;
+            mesh.applyMatrix4(basis.matrix);
             st.meshGroup.add(mesh);
           });
         })
@@ -399,6 +435,7 @@ export default function Viewer3D({
     clearGroup(st.cameraGroup);
     clearGroup(st.objectGroup);
 
+    const basis = buildWorldBasis(scene);
     const diag = scene.points.diagonal || 1;
     const d = diag * 0.025;
 
@@ -440,7 +477,7 @@ export default function Viewer3D({
 
       const converted = new Float32Array(verts.length);
       for (let i = 0; i < verts.length; i += 3) {
-        const t = w2t([verts[i], verts[i + 1], verts[i + 2]]);
+        const t = worldToThree([verts[i], verts[i + 1], verts[i + 2]], basis);
         converted[i] = t.x;
         converted[i + 1] = t.y;
         converted[i + 2] = t.z;
@@ -453,7 +490,7 @@ export default function Viewer3D({
 
     // semantic objects as markers
     scene.objects.forEach((obj) => {
-      const pos = w2t(obj.centroid);
+      const pos = worldToThree(obj.centroid, basis);
       const color = new THREE.Color(classColor(obj.class_name));
       const geo = new THREE.SphereGeometry(Math.max(d * 0.6, diag * 0.004), 14, 12);
       const mesh = new THREE.Mesh(geo, new THREE.MeshBasicMaterial({ color }));
@@ -475,17 +512,18 @@ export default function Viewer3D({
     st.objectGroup.visible = layers.objects;
 
     // frame the reconstruction once (refined automatically when cloud buffers load)
-    const lo = w2t(scene.points.bounds_min);
-    const hi = w2t(scene.points.bounds_max);
+    const lo = worldToThree(scene.points.bounds_min, basis);
+    const hi = worldToThree(scene.points.bounds_max, basis);
     const center = lo.clone().add(hi).multiplyScalar(0.5);
-    frameRef.current = { center: center.clone(), diag };
+    const floorY = Math.min(lo.y, hi.y);
+    frameRef.current = { center: center.clone(), diag, floorY };
     st.controls.target.copy(center);
-    st.camera.position.copy(center.clone().add(new THREE.Vector3(diag * 0.6, diag * 0.55, diag * 0.6)));
+    st.camera.position.copy(center.clone().add(new THREE.Vector3(diag * 0.28, diag * 0.22, diag * 0.92)));
     st.camera.near = Math.max(diag / 5000, 0.001);
     st.camera.far = Math.max(diag * 60, 50);
     st.camera.updateProjectionMatrix();
     st.controls.update();
-    st.grid.position.copy(center);
+    st.grid.position.set(center.x, floorY, center.z);
     st.grid.scale.setScalar(diag / 80);
   }, [scene]);
 
@@ -494,7 +532,8 @@ export default function Viewer3D({
     if (!st.renderer || !st.sceneObj) return;
     const bg = darkBg ? 0x111317 : 0xfbfbf9;
     st.renderer.setClearColor(bg, 1);
-    st.sceneObj.fog = new THREE.FogExp2(bg, 0.0005);
+    const curDiag = frameRef.current?.diag || 25;
+    st.sceneObj.fog = new THREE.FogExp2(bg, 0.00015 / Math.max(1, curDiag / 25));
     if (st.grid) {
       const mats = Array.isArray(st.grid.material) ? st.grid.material : [st.grid.material];
       mats.forEach((m: any) => {
@@ -517,12 +556,36 @@ export default function Viewer3D({
 
   useEffect(() => {
     const st = stateRef.current;
-    if (!resetSignal || !st.controls || !st.camera || !frameRef.current) return;
-    const { center, diag } = frameRef.current;
+    if (!resetSignal || !st.controls || !st.camera) return;
+    const pickBox = () => {
+      const candidates = [
+        layers.points && st.pointsGroup,
+        layers.ptv3 && st.semanticGroup,
+        layers.mapanything && st.mapAnythingGroup,
+        layers.mono && st.monoGroup,
+      ];
+      for (const grp of candidates) {
+        if (grp && grp.children?.length) {
+          const rb = grp.children[0]?.userData?.robustBox;
+          if (rb) return rb as { center: THREE.Vector3; diag: number; floorY?: number };
+        }
+      }
+      return frameRef.current;
+    };
+    const targetBox = pickBox();
+    if (!targetBox) return;
+    const { center, diag, floorY } = targetBox;
+    frameRef.current = { center: center.clone(), diag, floorY };
     st.controls.target.copy(center);
-    st.camera.position.copy(center.clone().add(new THREE.Vector3(diag * 0.55, diag * 0.45, diag * 0.65)));
+    st.camera.position.copy(center.clone().add(new THREE.Vector3(diag * 0.28, diag * 0.22, diag * 0.92)));
+    st.camera.near = Math.max(diag / 5000, 0.001);
+    st.camera.far = Math.max(diag * 60, 50);
     st.camera.updateProjectionMatrix();
     st.controls.update();
+    if (st.grid) {
+      st.grid.position.set(center.x, floorY ?? (center.y - diag * 0.2), center.z);
+      st.grid.scale.setScalar(diag / 80);
+    }
   }, [resetSignal]);
 
   // ---- layer + selection reactivity
@@ -530,7 +593,8 @@ export default function Viewer3D({
     const st = stateRef.current;
     if (!st.pointsGroup) return;
     // The PTv3 layer recolours the same points, so showing both would double-draw.
-    st.pointsGroup.visible = layers.points;
+    const showPtv3 = Boolean(layers.ptv3 && st.semanticGroup && st.semanticGroup.children.length > 0);
+    st.pointsGroup.visible = layers.points && !showPtv3;
     st.cameraGroup.visible = layers.cameras;
     st.objectGroup.visible = layers.objects;
     st.meshGroup.visible = layers.mesh;

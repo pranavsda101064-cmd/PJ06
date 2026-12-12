@@ -104,18 +104,26 @@ class JobRunner:
                            "message": "completed", "updated_at": db.utcnow()})
         except Cancelled:
             with db.session(db_path) as conn:
+                now_done = db.utcnow()
                 db.update(conn, "processing_jobs", "id", ctx.job_id,
-                          {"status": "cancelled", "message": "cancelled by user", "updated_at": db.utcnow()})
+                          {"status": "cancelled", "message": "cancelled by user", "updated_at": now_done})
+                if ctx.run_id:
+                    db.update(conn, "reconstruction_runs", "id", ctx.run_id,
+                              {"status": "cancelled", "finished_at": now_done})
         except Exception as exc:
             detail = f"{type(exc).__name__}: {exc}"
             trace = traceback.format_exc()[-4000:]
             with db.session(db_path) as conn:
+                now_done = db.utcnow()
                 db.update(conn, "processing_jobs", "id", ctx.job_id,
                           {"status": "failed", "error": detail, "message": detail[:500],
-                           "updated_at": db.utcnow()})
+                           "updated_at": now_done})
+                if ctx.run_id:
+                    db.update(conn, "reconstruction_runs", "id", ctx.run_id,
+                              {"status": "failed", "error": detail, "finished_at": now_done})
                 db.insert(conn, "job_events", {
                     "job_id": ctx.job_id, "stage": "error", "progress": -1.0,
-                    "message": trace, "level": "error", "created_at": db.utcnow(),
+                    "message": trace, "level": "error", "created_at": now_done,
                 })
         finally:
             with self._lock:

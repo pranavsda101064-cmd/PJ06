@@ -1,107 +1,147 @@
 # PROJECT ATLAS
 
-Photograph-driven spatial intelligence, built to run on an NVIDIA Jetson Orin Nano
-(8 GB) - and honestly to report what that hardware can and cannot do.
+**Photograph- and video-driven spatial intelligence built for edge GPUs (NVIDIA Jetson Orin Nano 8 GB & desktop CUDA) — with honest geometry guarantees.**
 
-Upload overlapping photographs or a video of one environment. ATLAS reconstructs
-verified camera poses and a real point cloud with COLMAP, filters the geometry, and
-opens it in a synchronised 3D view and top-down 2D map.
+Upload overlapping photographs or a walkaround video of an environment or rail asset. ATLAS runs COLMAP Structure-from-Motion, CUDA PatchMatch Dense MVS, Poisson surface reconstruction, and 3D Gaussian Splatting, then pairs them with MapAnything, Depth Anything V2, Point Transformer V3 (PTv3), and Grounding DINO + SAM 2 3D object fusion in a synchronized **3D Spatial View** and **Top-Down 2D Map**.
 
-## Principles
+---
 
-- **Edge only.** No cloud calls, no live cameras, no external sensors.
-- **Real geometry only.** Every scene version traces to a COLMAP model on disk.
-- **Relative scale only.** Nothing is labelled in metres, because nothing is metric.
-- **Failure is legible.** A stage that cannot run says so, with a reason.
+## Live Showcase — Locomotive Walkaround (`high` preset)
 
-## Quick start
+Captured from `Locomotive Walkaround` (`60` walkaround video frames, `exhaustive` matcher):
+
+| Metric | Verified Result |
+|---|---|
+| **Registered Cameras** | `60 / 60` (`0.417 px` mean reprojection error) |
+| **Sparse / Dense Geometry** | `10,506` sparse -> `565,095` fused MVS -> **`441,769`** filtered points + Poisson mesh |
+| **3D Gaussian Splatting** | **`441,769`** primitives (`SH-DC RGB`, `PSNR: 11.5286`) |
+| **MapAnything Prediction** | **`342,068`** predicted points (`0.30%` camera-span fit residual) |
+| **PTv3 Semantics** | **`200,000`** points labelled (`SemanticRail3D`, 7-class) |
+| **3D Object Detection** | **`12`** 3D objects (`locomotive`, `cone`, `rail`, `wheel`, `bogie`) |
+
+| Reconstruction Mode | Preview (3D Spatial View + Top-Down 2D Map) |
+|---|---|
+| **Point Cloud** (`Reconstructed points`) | ![Point Cloud](docs/screenshots/locomotive_walkaround/01_point_cloud.png) |
+| **Surface Mesh** (`Mesh surface`) | ![Mesh Surface](docs/screenshots/locomotive_walkaround/02_mesh.png) |
+| **Camera Geometry** (`60` frustums) | ![Camera Geometry](docs/screenshots/locomotive_walkaround/03_camera_geometry.png) |
+| **Semantic 3D** (`PTv3` + `3D Objects`) | ![Semantic 3D](docs/screenshots/locomotive_walkaround/04_semantic_3d.png) |
+| **3D Gaussian Splatting** (`441,769` splats) | ![Gaussian Splatting](docs/screenshots/locomotive_walkaround/05_gaussian_splatting.png) |
+| **MapAnything Prediction** (standalone) | ![MapAnything Prediction](docs/screenshots/locomotive_walkaround/06_mapanything_prediction.png) |
+| **Combined Layers** (points + mesh + cameras + objects + MapAnything) | ![Combined Layers](docs/screenshots/locomotive_walkaround/07_combined_layers.png) |
+
+See the full gallery in [docs/screenshots/locomotive_walkaround/README.md](docs/screenshots/locomotive_walkaround/README.md).
+
+---
+
+## Core Principles
+
+- **Edge only.** No cloud calls, no live camera streams, no external telemetry sensors.
+- **Real geometry only.** Every valid scene version traces directly to a verified COLMAP model on disk.
+- **Relative scale honesty.** Reconstruction outputs stay in `reconstruction_units` unless metric calibration exists; unverified predictions (Mono-depth, MapAnything, PTv3) are isolated in separate layers and never merged into measured COLMAP geometry.
+- **Fail fast & legible failures.** Invalid sparse solves (`< 3` cameras, `< 100` sparse points, or collapsed parallax) skip Dense MVS and downstream GPU layers immediately with actionable diagnostics.
+
+---
+
+## Pipeline Architecture
+
+```text
+Photos / Video (ffmpeg)
+   └──► Quality & Duplicate Check
+           └──► COLMAP SfM (Exhaustive / Sequential / ALIKED+LightGlue)
+                   └──► Validity Gate (>= 3 cams, >= 100 sparse pts, spread >= 0.01)
+                           ├──► COLMAP CUDA Dense MVS + Poisson Mesh
+                           ├──► 3D Gaussian Splatting (gsplat CUDA / torch fallback)
+                           ├──► MapAnything Metric Layer + Depth Anything V2 Fill
+                           ├──► Point Transformer V3 (SemanticRail3D / ScanNet)
+                           └──► Grounding DINO + SAM 2 -> 3D Object Fusion
+```
+
+---
+
+## Quick Start
+
+### Windows (PowerShell, local CUDA + models)
+
+```powershell
+.\scripts\run_atlas.ps1
+# Opens http://127.0.0.1:8000/
+```
+
+### Linux / Jetson
 
 ```bash
 python -m pip install -r requirements-edge.txt
+python -m atlas doctor           # probes CUDA, COLMAP, LightGlue, Mono-depth, PTv3, 3DGS
 python -m atlas serve            # http://127.0.0.1:8000/
 ```
 
-Needs COLMAP for reconstruction (`sudo apt-get install colmap`), and ffmpeg for
-video input. Both are probed at runtime, never assumed.
+Requires `colmap` on `PATH` (or `ATLAS_COLMAP`) and `ffmpeg`/`ffprobe` for video uploads.
 
-### Optional edge upgrades (operator-installed)
+### Optional Edge Models
 
-| Capability | Install | Enable |
+| Capability | Setup / Env | Notes |
 |---|---|---|
-| Dense MVS | CUDA COLMAP build at `ATLAS_COLMAP_DENSE` or beside the interpreter | `run_dense="auto"` (default) |
-| Repeatable matching | `pip install torch kornia` (or `lightglue`) | `matcher="lightglue"` |
-| Mono-depth hypothesis | `pip install torch transformers` + local Depth Anything V2 Small snapshot | `ATLAS_MONO_DEPTH=1`, `mono_depth="auto"` |
+| **Dense MVS + Poisson Mesh** | CUDA COLMAP at `ATLAS_COLMAP_DENSE` or `tools/colmap` | `run_dense="auto"` (`high` / `max` presets) |
+| **3D Gaussian Splatting** | `ATLAS_3DGS=1` + `gsplat` CUDA | Trains SH-DC `.ply` appearance layer |
+| **MapAnything** | `ATLAS_MAPANYTHING=1` + `.venvs/mapanything` | Independent metric prediction layer |
+| **Depth Anything V2** | `ATLAS_MONO_DEPTH=1` + local snapshot | Fills unseen regions only |
+| **PTv3 Semantics** | `ATLAS_PTV3=1` + `.venvs/ptv3` (`ptv3-rail-full` / ScanNet) | Advisory 3D point labels |
+| **ALIKED + LightGlue** | `pip install torch kornia` | `matcher="lightglue"` |
 
-The CUDA COLMAP binary and the Depth Anything snapshot are supplied by the
-operator. The only network fetch is the public ALIKED/LightGlue checkpoint, which
-is pulled once into the local torch cache the first time `matcher="lightglue"`
-actually runs; later runs are offline.
+---
 
-`python -m atlas doctor` prints the detected CUDA state, dense binary,
-ALIKED+LightGlue readiness and depth checkpoint path. Any missing piece is
-reported as absent and the pipeline continues with labelled sparse geometry.
+## Railway Rolling-Stock Inspection
 
-## Railway inspection
-
-The same capture pipeline doubles as a rolling-stock examination record: uploaded
-images of a train side become a wagon record with a component inventory, defects,
-alerts and downloadable reports. It follows the MVIS-style taxonomy published by
-L2M Rail with DFCCIL and IISc, and is deliberately explicit about what it cannot
-claim - relative units, evidence rather than condition, and an unimplemented wagon
-check digit.
+ATLAS doubles as a rolling-stock inspection workflow: train/wagon captures produce component inventories, defect records, alerts, and JSON/CSV/Markdown inspection deliverables aligned with the MVIS-style taxonomy (L2M Rail / DFCCIL / IISc), explicitly stating relative-scale bounds and inspection coverage gaps.
 
 See [docs/ATLAS_RAILWAY_INSPECTION.md](docs/ATLAS_RAILWAY_INSPECTION.md).
 
-## Official third-party stack
+---
 
-Six public repositories, acquired in a fixed order into `third_party/`, one at a
-time, after a compatibility inspection - never installed all at once:
+## Official Third-Party Stack
 
-1. [COLMAP](https://github.com/colmap/colmap) - core SfM/MVS reconstruction
-2. [Open3D](https://github.com/isl-org/Open3D) - geometry processing (optional)
-3. [MapAnything](https://github.com/facebookresearch/map-anything) - alternative metric reconstruction (Apache checkpoint)
-4. [Grounding DINO](https://github.com/IDEA-Research/GroundingDINO) - open-set detection
-5. [SAM 2](https://github.com/facebookresearch/sam2) - image segmentation
-6. [Pointcept](https://github.com/Pointcept/Pointcept) - point-cloud semantics (PTv3)
+Six public repositories, acquired into `third_party/` via `scripts/setup_third_party.sh`:
 
-```bash
-bash scripts/setup_third_party.sh check    # preflight: JetPack, CUDA, PyTorch, RAM, disk (read-only)
-bash scripts/setup_third_party.sh clone --only colmap
-python -m atlas doctor                     # what is actually ready
+1. [COLMAP](https://github.com/colmap/colmap) — core SfM / Dense MVS / Poisson meshing
+2. [Open3D](https://github.com/isl-org/Open3D) — geometry processing (optional)
+3. [MapAnything](https://github.com/facebookresearch/map-anything) — dense metric prediction layer
+4. [Grounding DINO](https://github.com/IDEA-Research/GroundingDINO) — open-set 2D detection
+5. [SAM 2](https://github.com/facebookresearch/sam2) — instance segmentation masks
+6. [Pointcept](https://github.com/Pointcept/Pointcept) — Point Transformer V3 (`PTv3`) 3D semantics
+
+---
+
+## Repository Layout
+
+```text
+PJ06/
+├── atlas/                      # Python backend: API, pipeline, vision, reconstruction, geometry, perception, rail
+├── frontend/                   # React + TypeScript + Three.js Spatial Explorer (+ built frontend/dist)
+├── scripts/                    # Launchers, Jetson setup, isolated workers, PTv3/YOLO fine-tuning
+├── docs/                       # Specifications, architecture, schemas, validation plans, and screenshots
+├── examples/synthetic_wagon/   # Synthetic wagon orbit renderer and sample crops/views
+├── dev/diagnostics/            # Historical diagnostic scripts and run logs/artifacts
+├── tests/                      # Unit test suite
+├── pyproject.toml
+├── requirements-edge.txt
+└── requirements-optional.txt
 ```
 
-Nothing is installed or downloaded by ATLAS itself: no `pip`, no checkpoints, no
-system changes. Licences are per-checkpoint - see
-[docs/ATLAS_OFFICIAL_STACK.md](docs/ATLAS_OFFICIAL_STACK.md) before any
-commercial use.
-
-## Layout
-
-    atlas/      Python package - API, pipeline, vision, reconstruction, geometry, perception
-    frontend/   React + TypeScript + Three.js; build once, ship frontend/dist
-    scripts/    audit (read-only), setup, third-party acquisition, run, benchmark
-    docs/       specification, architecture, schema, coordinates, validation, plan
-    tests/      pytest suite (70 tests)
+---
 
 ## Documentation
 
 | Document | Contents |
 |---|---|
-| [Product spec](docs/ATLAS_PRODUCT_SPEC.md) | scope, non-goals, honesty rules |
-| [Architecture](docs/ATLAS_ARCHITECTURE.md) | process model, modules, failure behaviour |
-| [Pipeline](docs/ATLAS_RECONSTRUCTION_PIPELINE.md) | stages, presets, degradation |
-| [Model registry](docs/ATLAS_MODEL_REGISTRY.md) | licences, status, exclusions |
-| [Official stack](docs/ATLAS_OFFICIAL_STACK.md) | six repositories, order, compatibility gates |
-| [Data schema](docs/ATLAS_DATA_SCHEMA.md) | files, tables, binary layout |
-| [Coordinate systems](docs/ATLAS_COORDINATE_SYSTEMS.md) | every frame and transform |
-| [Validation](docs/ATLAS_VALIDATION_PLAN.md) | what is proven, what is not |
-| [Compatibility](docs/ATLAS_COMPATIBILITY_REPORT.md) | dependency risk on ARM64 |
-| [Execution plan](docs/ATLAS_EXECUTION_PLAN.md) | phases and approval gates |
-| [Setup guide](docs/ATLAS_SETUP_GUIDE.md) | laptop and Jetson commands |
-| [Development log](docs/ATLAS_DEVELOPMENT_LOG.md) | decisions, bugs, measurements |
-
-## Status
-
-Backend, pipeline, frontend and tests are complete and validated on a development
-machine (see the validation plan). The Jetson deployment is at the audit gate: the
-hardware inventory must be run on the device before any environment change.
+| [Product Spec](docs/ATLAS_PRODUCT_SPEC.md) | Scope, non-goals, honesty rules |
+| [Architecture](docs/ATLAS_ARCHITECTURE.md) | Process model, modules, failure behaviour |
+| [Pipeline](docs/ATLAS_RECONSTRUCTION_PIPELINE.md) | Stages, presets, degradation |
+| [Model Registry](docs/ATLAS_MODEL_REGISTRY.md) | Licences, status, exclusions |
+| [Official Stack](docs/ATLAS_OFFICIAL_STACK.md) | Six repositories, acquisition order, gates |
+| [Data Schema](docs/ATLAS_DATA_SCHEMA.md) | Files, SQLite tables, binary layout |
+| [Coordinate Systems](docs/ATLAS_COORDINATE_SYSTEMS.md) | Camera, COLMAP, Three.js, and 2D map transforms |
+| [Validation Plan](docs/ATLAS_VALIDATION_PLAN.md) | Verified checks and known limits |
+| [Compatibility Report](docs/ATLAS_COMPATIBILITY_REPORT.md) | ARM64 / Jetson dependency notes |
+| [Execution Plan](docs/ATLAS_EXECUTION_PLAN.md) | Phases and approval gates |
+| [Setup Guide](docs/ATLAS_SETUP_GUIDE.md) | Laptop and Jetson commands |
+| [Development Log](docs/ATLAS_DEVELOPMENT_LOG.md) | Decisions, bugs, and measurements |

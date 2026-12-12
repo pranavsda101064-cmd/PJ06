@@ -52,19 +52,25 @@ class Ptv3Result:
                 for i in self.labels]
 
     def manifest(self) -> dict[str, Any]:
+        worker = self.report.get("worker") if isinstance(self.report, dict) else None
+        worker_classes = worker.get("classes") if isinstance(worker, dict) else None
+        is_rail = isinstance(worker_classes, list) and len(worker_classes) > 0 and worker_classes != SCANNET_CLASSES
+        classes = worker_classes if isinstance(worker_classes, list) and worker_classes else SCANNET_CLASSES
         return {
             "status": self.status,
             "reason": self.reason,
-            "model": MODEL_ID,
-            "licence": LICENCE,
+            "model": "PTv3-rail (SemanticRail3D fine-tuned)" if is_rail else MODEL_ID,
+            "licence": "CC-BY-4.0 (fine-tuned head) / CC-BY-NC-4.0 (base)" if is_rail else LICENCE,
             "research_only": True,
-            "domain_shift": True,
-            "domain": "ScanNet indoor 20-class",
+            "domain_shift": not is_rail,
+            "domain": f"SemanticRail3D ({len(classes)}-class)" if is_rail else "ScanNet indoor 20-class",
             "points_labelled": int(len(self.labels)),
-            "classes": SCANNET_CLASSES,
+            "classes": classes,
             "note": (
-                "PTv3 proposes indoor semantic labels. Railway captures are out of "
-                "the training domain, so treat these as weak evidence, not truth."
+                "PTv3 fine-tuned on SemanticRail3D railway point clouds."
+                if is_rail
+                else "PTv3 proposes indoor semantic labels. Railway captures are out of "
+                     "the training domain, so treat these as weak evidence, not truth."
             ),
             **self.report,
         }
@@ -145,5 +151,4 @@ def run_ptv3(
 
     if on_progress:
         on_progress("semantics", 1.0, f"PTv3 labelled {len(labels)} points")
-    report.pop("classes", None)
     return Ptv3Result("ok", "", labels, indices, {"worker": report})

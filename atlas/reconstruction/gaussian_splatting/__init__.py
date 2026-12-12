@@ -62,6 +62,8 @@ def run_gaussian_splatting(
     out_dir: Path,
     config: GaussianSplatConfig | None = None,
     on_progress: ProgressFn | None = None,
+    init_points: Any = None,
+    init_colors: Any = None,
 ) -> GaussianSplatResult:
     config = config or GaussianSplatConfig()
     if not config.enabled:
@@ -74,6 +76,11 @@ def run_gaussian_splatting(
     engine = config.engine
     if engine in ("auto", "gsplat"):
         from .gsplat_trainer import run_gsplat
-        return run_gsplat(model, image_dir, out_dir, config, on_progress=on_progress)
+        return run_gsplat(
+            model, image_dir, out_dir, config,
+            on_progress=on_progress,
+            init_points=init_points,
+            init_colors=init_colors,
+        )
 
     return GaussianSplatResult("unavailable", f"unsupported 3DGS engine: {engine}")

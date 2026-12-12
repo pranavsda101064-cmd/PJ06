@@ -197,19 +197,51 @@ def fit_depth_to_sfm(
         px = np.clip((u * scale_x).astype(np.int64), 0, width - 1)
         py = np.clip((v * scale_y).astype(np.int64), 0, height - 1)
         sample = prediction[py, px].astype(np.float64)
-        finite = np.isfinite(sample) & np.isfinite(depth)
+        finite = np.isfinite(sample) & np.isfinite(depth) & (depth > 1e-6)
         if finite.sum() < min_points:
             return None
         sample, target = sample[finite], depth[finite]
         a, b, inliers, rmse = _robust_affine(sample, target)
+        mode = "linear"
+
+        # Depth Anything V2 outputs relative inverse depth (disparity); also test
+        # fitting 1/depth = a*pred + b and pick whichever fits the SfM depths better.
+        inv_a, inv_b, inv_inliers, inv_rmse = _robust_affine(sample, 1.0 / target)
+        if inv_a is not None and inv_inliers >= min_inliers:
+            denom = inv_a * sample + inv_b
+            good_inv = denom > 1e-6
+            if good_inv.sum() >= min_inliers:
+                pred_inv_d = np.where(good_inv, 1.0 / np.maximum(denom, 1e-6), np.nan)
+                err_inv = np.abs(target[good_inv] - pred_inv_d[good_inv])
+                inv_depth_rmse = float(np.sqrt(np.mean(err_inv ** 2)))
+                if a is None or (inv_depth_rmse < rmse and inv_inliers >= min_inliers):
+                    a, b, inliers, rmse, mode = inv_a, inv_b, inv_inliers, inv_depth_rmse, "inverse"
+
         if a is None:
             return None
         if inliers >= min_inliers:
             break
     if inliers < min_inliers:
         return None
-    return {"a": float(a), "b": float(b), "inliers": int(inliers), "samples": int(finite.sum()),
-            "rmse": float(rmse)}
+    med_depth = float(np.median(target))
+    target_var = float(np.var(target))
+    if med_depth > 1e-6 and rmse > 0.4 * med_depth:
+        return None
+    if med_depth > 1e-6 and float(np.std(target)) > 0.05 * med_depth and target_var > 1e-9:
+        if (rmse * rmse) > 0.85 * target_var:
+            return None
+    d_lo = max(1e-4, float(np.percentile(target, 2)) * 0.4)
+    d_hi = float(np.percentile(target, 98)) * 1.6
+    return {
+        "a": float(a),
+        "b": float(b),
+        "mode": mode,
+        "inliers": int(inliers),
+        "samples": int(finite.sum()),
+        "rmse": float(rmse),
+        "depth_min": d_lo,
+        "depth_max": max(d_lo * 2.0, d_hi),
+    }
 
 
 def _robust_affine(pred: np.ndarray, target: np.ndarray) -> tuple[float | None, float, int, float]:
@@ -310,8 +342,15 @@ def build_mono_depth(
         h, w = prediction_small.shape
         rays = _camera_rays(camera, w, h) @ image.rotation_w2c().T
         rays /= np.linalg.norm(rays, axis=1, keepdims=True)
-        depth = fit["a"] * prediction_small.ravel() + fit["b"]
-        valid = np.isfinite(depth) & (depth > config.min_depth) & (depth < config.max_depth)
+        raw_pred = prediction_small.ravel().astype(np.float64)
+        if fit.get("mode") == "inverse":
+            denom = fit["a"] * raw_pred + fit["b"]
+            depth = np.where(denom > 1e-6, 1.0 / np.maximum(denom, 1e-6), np.nan)
+        else:
+            depth = fit["a"] * raw_pred + fit["b"]
+        d_min = max(config.min_depth, float(fit.get("depth_min", config.min_depth)))
+        d_max = min(config.max_depth, float(fit.get("depth_max", config.max_depth)))
+        valid = np.isfinite(depth) & (depth > d_min) & (depth < d_max)
         origin = np.asarray(image.center(), dtype=np.float64)
         world = origin + rays[valid] * depth[valid, None]
         # Only keep pixels whose ray did not already hit measured geometry.

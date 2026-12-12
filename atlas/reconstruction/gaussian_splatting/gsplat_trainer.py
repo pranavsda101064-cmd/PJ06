@@ -188,7 +188,11 @@ def _rasterize_torch(means, quats, scales, opacities, colors_sh, viewmat, K, wid
 
 
 def run_gsplat(model: SparseModel, image_dir: Path, out_dir: Path, config: GaussianSplatConfig,
-               on_progress: ProgressFn | None = None) -> GaussianSplatResult:
+               on_progress: ProgressFn | None = None,
+               init_points: Any = None,
+               init_colors: Any = None) -> GaussianSplatResult:
+    image_dir = Path(image_dir)
+    out_dir = Path(out_dir)
     try:
         import torch
     except Exception as exc:
@@ -229,16 +233,34 @@ def run_gsplat(model: SparseModel, image_dir: Path, out_dir: Path, config: Gauss
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     rng = np.random.default_rng(42)
-    pts = np.asarray(model.points, dtype=np.float32)
-    cols = np.asarray(model.colors, dtype=np.float32) / 255.0
+    if init_points is not None and len(init_points) >= 50:
+        pts = np.asarray(init_points, dtype=np.float32)
+        if init_colors is not None and len(init_colors) == len(pts):
+            cols_raw = np.asarray(init_colors, dtype=np.float32)
+            cols = cols_raw / 255.0 if cols_raw.max() > 1.0 else cols_raw
+        else:
+            cols = np.full((len(pts), 3), 0.7, dtype=np.float32)
+    else:
+        pts = np.asarray(model.points, dtype=np.float32)
+        cols = np.asarray(model.colors, dtype=np.float32) / 255.0
     if len(pts) > config.max_gaussians:
         sel = rng.choice(len(pts), config.max_gaussians, replace=False)
         pts, cols = pts[sel], cols[sel]
 
     means = torch.nn.Parameter(torch.tensor(pts, dtype=torch.float32, device=device))
-    center = pts.mean(axis=0)
-    d = np.linalg.norm(pts - center, axis=1)
-    base_scale = np.log(np.full((len(pts), 3), max(np.percentile(d, 10) * 0.02, 1e-3), dtype=np.float32))
+    # Initialize Gaussian scale from local k-NN spacing so splats fit the actual
+    # surface density instead of collapsing or bloating across outlier distances.
+    try:
+        from scipy.spatial import cKDTree
+        sample_pts = pts[rng.choice(len(pts), min(len(pts), 10000), replace=False)] if len(pts) > 10000 else pts
+        dists, _ = cKDTree(sample_pts).query(sample_pts, k=min(4, len(sample_pts)))
+        nn = float(np.median(dists[:, 1:])) if dists.shape[1] > 1 else 0.02
+        init_scale = max(nn * 0.65, 1e-4)
+    except Exception:
+        center = np.median(pts, axis=0)
+        d = np.linalg.norm(pts - center, axis=1)
+        init_scale = max(float(np.percentile(d, 50)) * 0.01, 1e-3)
+    base_scale = np.log(np.full((len(pts), 3), init_scale, dtype=np.float32))
     scales = torch.nn.Parameter(torch.tensor(base_scale, dtype=torch.float32, device=device))
     quats = torch.nn.Parameter(torch.tensor(np.tile([1, 0, 0, 0], (len(pts), 1)), dtype=torch.float32, device=device))
     opacities = torch.nn.Parameter(torch.full((len(pts),), -1.2, dtype=torch.float32, device=device))
@@ -298,7 +320,8 @@ def run_gsplat(model: SparseModel, image_dir: Path, out_dir: Path, config: Gauss
         return color_loss + reg
 
     losses = []
-    for step in range(1, config.iterations + 1):
+    effective_iters = config.iterations if (use_gsplat and rasterization is not None) else min(config.iterations, 2000)
+    for step in range(1, effective_iters + 1):
         view = train_views[(step - 1) % len(train_views)]
         if use_gsplat and rasterization is not None:
             pred, gt = _render(view, require_grad=True)
@@ -309,10 +332,10 @@ def run_gsplat(model: SparseModel, image_dir: Path, out_dir: Path, config: Gauss
         loss.backward()
         opt.step()
         losses.append(float(loss.detach().cpu()))
-        if on_progress and (step == 1 or step % 100 == 0 or step == config.iterations):
-            on_progress("gaussian_splatting", min(0.99, step / config.iterations),
-                        f"3DGS step {step}/{config.iterations} loss={losses[-1]:.4f}")
-        if step % 500 == 0 or step == config.iterations:
+        if on_progress and (step == 1 or step % 100 == 0 or step == effective_iters):
+            on_progress("gaussian_splatting", min(0.99, step / effective_iters),
+                        f"3DGS step {step}/{effective_iters} loss={losses[-1]:.4f}")
+        if step % 500 == 0 or step == effective_iters:
             ckpt = ckpt_dir / f"step_{step}.pt"
             torch.save({"step": step, "means": means.detach().cpu(), "scales": scales.detach().cpu(),
                         "quats": quats.detach().cpu(), "opacities": opacities.detach().cpu(),
@@ -365,3 +388,4 @@ def _ssim_torch(pred, gt):
     sy = gt.var()
     sxy = ((pred - mu_x) * (gt - mu_y)).mean()
     return ((2*mu_x*mu_y + c1)*(2*sxy + c2))/((mu_x*mu_x + mu_y*mu_y + c1)*(sx + sy + c2))
+

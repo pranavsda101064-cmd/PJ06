@@ -39,6 +39,17 @@ def _startup() -> None:
     root = ensure_data_root()
     db.init_db(get_settings().db_path)
     _seed_registry()
+    # Mark any jobs/runs left mid-flight from an interrupted server as failed.
+    with db.session(_db()) as conn:
+        now = db.utcnow()
+        conn.execute(
+            "UPDATE processing_jobs SET status = 'failed', error = COALESCE(error, 'interrupted by server restart'), updated_at = ? WHERE status IN ('running', 'queued')",
+            (now,),
+        )
+        conn.execute(
+            "UPDATE reconstruction_runs SET status = 'failed', error = COALESCE(error, 'interrupted by server restart'), finished_at = COALESCE(finished_at, ?) WHERE status IN ('running', 'queued')",
+            (now,),
+        )
     print(f"[atlas] data root: {root}")
     print(f"[atlas] database : {get_settings().db_path}")
 
@@ -426,10 +437,10 @@ def scene_versions(project_id: str) -> list[dict[str, Any]]:
             if mpath.exists():
                 m = json.loads(mpath.read_text(encoding="utf-8"))
                 item["summary"] = {
-                    "point_count": m.get("point_count"),
-                    "filtered_point_count": m.get("filtered_point_count"),
+                    "point_count": (m.get("points") or {}).get("count"),
+                    "filtered_point_count": (m.get("pointcloud") or {}).get("count"),
                     "valid": m.get("valid"),
-                    "dense_source": m.get("dense_source"),
+                    "dense_source": m.get("geometry_source"),
                     "gaussian_splatting": (m.get("gaussian_splatting") or {}).get("status"),
                     "mesh": bool(m.get("mesh_ply")),
                 }

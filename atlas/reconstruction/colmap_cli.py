@@ -34,7 +34,7 @@ class ColmapProcessError(ReconstructionError):
     pass
 
 def estimate_focal_hint(image_dir: Path) -> tuple[float, float, float] | None:
-    """A defensible starting focal length from the widest image in the set.
+    """A defensible starting focal length from EXIF or the widest image in the set.
 
     COLMAP initialises an unknown camera with the EXIF focal length when it can
     find one. Screenshots, phone frames stripped of EXIF and synthetic renders
@@ -48,12 +48,22 @@ def estimate_focal_hint(image_dir: Path) -> tuple[float, float, float] | None:
     from PIL import Image
 
     best: tuple[int, int] | None = None
+    exif_focal: float | None = None
     try:
         for path in sorted(image_dir.iterdir()):
             if path.suffix.lower() not in {'.jpg', '.jpeg', '.png', '.webp', '.bmp'}:
                 continue
             with Image.open(path) as handle:
                 width, height = handle.size
+                if exif_focal is None:
+                    try:
+                        exif = handle.getexif()
+                        # 41989 = FocalLengthIn35mmFilm
+                        f35 = exif.get(41989)
+                        if f35 and float(f35) > 0:
+                            exif_focal = (float(f35) / 36.0) * max(width, height)
+                    except Exception:
+                        pass
             if best is None or width * height > best[0] * best[1]:
                 best = (width, height)
             if len([p for p in image_dir.iterdir() if p.suffix.lower() in {'.jpg', '.png'}]) > 64:
@@ -63,8 +73,8 @@ def estimate_focal_hint(image_dir: Path) -> tuple[float, float, float] | None:
     if best is None:
         return None
     width, height = best
-    # 1.2 * max(w, h) is COLMAP's own default guess: a ~44 degree horizontal FOV.
-    focal = 1.2 * max(width, height)
+    # Use EXIF 35mm-equiv focal if present; else 1.2 * max(w, h) (~44 deg HFOV).
+    focal = exif_focal if (exif_focal and 0.3 * max(width, height) <= exif_focal <= 4.0 * max(width, height)) else (1.2 * max(width, height))
     return focal, width / 2.0, height / 2.0
 
 
@@ -379,7 +389,7 @@ class ColmapCliReconstructor:
         attempts = max(1, int(config.mapping_attempts))
         mapper_span = _STAGE_WEIGHTS["sparse_sfm"]
         best_dir: Path | None = None
-        best_rank = (-1, -1.0, -1.0)
+        best_rank = (-1, -1, -1, -1.0, -1.0)
         last_tail = ""
         for attempt in range(1, attempts + 1):
             attempt_root = sparse_root / f"attempt{attempt}"
@@ -415,17 +425,21 @@ class ColmapCliReconstructor:
                 if not candidate_model.images:
                     continue
                 spread = _geometry_spread(candidate_model)
+                sane_focal = _sane_focals(candidate_model)
+                healthy_track = _healthy_trajectory(candidate_model)
                 rank = (
+                    1 if (spread >= 0.01 and sane_focal and healthy_track) else 0,
+                    1 if (spread >= 0.01 and sane_focal) else 0,
                     1 if spread >= 0.01 else 0,
                     float(len(candidate_model.images)),
                     float(len(candidate_model.points)),
                 )
                 if rank > best_rank:
                     best_dir, best_rank = candidate, rank
-            if best_rank[1] >= num_images:
+            if best_rank[0] == 1 and best_rank[3] >= num_images:
                 break
             on_progress("sparse_sfm", base + mapper_span / attempts,
-                        f"attempt {attempt}/{attempts}: {int(max(best_rank[1], 0))} of {num_images} cameras")
+                        f"attempt {attempt}/{attempts}: {int(max(best_rank[3], 0))} of {num_images} cameras")
 
         if best_dir is None:
             raise ColmapProcessError(
@@ -461,6 +475,15 @@ class ColmapCliReconstructor:
 
         run_dense = config.run_dense
         if run_dense == "off":
+            return result
+
+        if len(model.images) < 3 or len(model.points) < 100 or (len(model.images) > 1 and _geometry_spread(model) < 0.01):
+            result["dense_status"] = "skipped"
+            result["dense_reason"] = (
+                f"sparse SfM below validity gate ({len(model.images)} cameras, "
+                f"{len(model.points)} points); skipping dense MVS"
+            )
+            on_progress("dense_gate", 0.97, result["dense_reason"])
             return result
 
         ok, reason = self.dense_supported()
@@ -547,11 +570,31 @@ class ColmapCliReconstructor:
             raise ColmapProcessError("dense_fuse", "stereo_fusion produced no fused.ply")
 
         # Dense gate. Fused points are the pixels PatchMatch survived geometric
-        # consistency; if too few survive, this is not dense MVS worth showing.
+        # consistency; if too few survive (common on compressed/video frames),
+        # retry once with a slightly relaxed fusion tolerance before falling back.
         from ..geometry.plyio import count_ply_vertices
 
         fused_points = count_ply_vertices(fused)
-        accepted = fused_points >= max(1, int(config.dense_min_points))
+        min_pts = max(1, int(config.dense_min_points))
+        if fused_points < min_pts:
+            on_progress("dense_fuse", 0.96, f"strict fusion had {fused_points} pts (< {min_pts}); retrying relaxed stereo fusion")
+            self._stream(
+                [
+                    "stereo_fusion",
+                    "--workspace_path", str(dense_root),
+                    "--workspace_format", "COLMAP",
+                    "--input_type", "geometric",
+                    "--StereoFusion.min_num_pixels", "2",
+                    "--StereoFusion.max_reproj_error", "4.0",
+                    "--StereoFusion.max_depth_error", "0.05",
+                    "--output_path", str(fused),
+                ],
+                "dense_fuse", on_progress, cancel, 0.96, 0.01, config.timeout_s, logs,
+                exe=dense_exe,
+            )
+            if fused.exists() and fused.stat().st_size > 0:
+                fused_points = count_ply_vertices(fused)
+        accepted = fused_points >= min_pts
         report = {
             "fused_points": fused_points,
             "min_points": int(config.dense_min_points),
@@ -653,6 +696,36 @@ def _geometry_spread(model: Any) -> float:
     if camera_span <= 1e-9:
         return 0.0
     return point_diagonal / camera_span
+
+
+def _sane_focals(model: Any) -> bool:
+    """Reject degenerate models where BA drifted focal length or radial distortion to extremes."""
+    for cam in getattr(model, "cameras", {}).values():
+        max_dim = float(max(getattr(cam, "width", 0), getattr(cam, "height", 0), 1))
+        ratio = float(getattr(cam, "fx", 0.0)) / max_dim
+        if ratio < 0.35 or ratio > 2.4:
+            return False
+        params = getattr(cam, "params", ())
+        if len(params) >= 4 and abs(float(params[3])) > 0.35:
+            return False
+    return True
+
+
+def _healthy_trajectory(model: Any) -> bool:
+    """True when cameras are distributed rather than stacked at a single spot."""
+    import numpy as np
+
+    if len(model.images) < 3:
+        return True
+    centres = np.array([im.center() for im in model.images.values()], dtype=np.float64)
+    span = float(np.linalg.norm(centres.max(axis=0) - centres.min(axis=0)))
+    if span <= 1e-6:
+        return False
+    med = np.median(centres, axis=0)
+    dists = np.linalg.norm(centres - med, axis=1)
+    # If >60% of cameras collapsed within 1% of the total span around one point,
+    # the trajectory split/collapsed.
+    return float((dists > 0.01 * span).mean()) >= 0.4
 
 
 def terminate_background(proc: subprocess.Popen | None) -> None:

@@ -64,7 +64,7 @@ class MapAnythingResult:
             **self.report,
             # The viewer reads alignment at the top level, so lift it out of the
             # raw worker report instead of making every consumer dig for it.
-            "alignment": (self.report.get("alignment") or None),
+            "alignment": (self.report.get("alignment") or (self.report.get("worker") or {}).get("alignment") or None),
         }
 
 
@@ -188,14 +188,24 @@ def _pose_c2w(image: Any) -> np.ndarray:
 
 
 def _select_views(model: SparseModel, limit: int) -> list[tuple[Any, Any]]:
-    """Evenly-spaced registered images, so the model sees the whole capture."""
+    """Select spatially spread registered images covering the full camera trajectory."""
     pairs: list[tuple[Any, Any]] = []
-    for image in model.images.values():
+    for image in sorted(model.images.values(), key=lambda im: (im.name, im.image_id)):
         camera = model.cameras.get(image.camera_id)
         if camera is None:
             continue
         pairs.append((image, camera))
-    if len(pairs) > limit:
-        step = len(pairs) / float(limit)
-        pairs = [pairs[int(i * step)] for i in range(limit)]
-    return pairs
+    if len(pairs) <= limit or limit <= 0:
+        return pairs
+    centres = np.array([im.center() for im, _ in pairs], dtype=np.float64)
+    # Greedy furthest-point sampling avoids picking all views from a single
+    # collapsed or dense cluster when cameras cover a wider track.
+    selected = [0]
+    min_dists = np.linalg.norm(centres - centres[0], axis=1)
+    for _ in range(limit - 1):
+        nxt = int(np.argmax(min_dists))
+        selected.append(nxt)
+        d = np.linalg.norm(centres - centres[nxt], axis=1)
+        min_dists = np.minimum(min_dists, d)
+    selected.sort()
+    return [pairs[i] for i in selected]

@@ -38,7 +38,7 @@ export default function Explorer({ projectId, onBack }: { projectId: string; onB
       .scene(projectId)
       .then((s) => {
         setScene(s);
-        if (s.mapanything?.status === "ok" && (s.geometry_source !== "dense_mvs" || s.points.count < 5000)) {
+        if (s.mapanything?.status === "ok" && s.points.count < 500) {
           setLayers((prev) => ({ ...prev, mapanything: true }));
         }
       })
@@ -159,7 +159,9 @@ export default function Explorer({ projectId, onBack }: { projectId: string; onB
               ? (scene.ptv3.points_labelled?.toLocaleString() ?? 0) +
                 " points labelled with " + (scene.ptv3.domain ?? "ScanNet") + "."
               : scene.ptv3.reason || scene.ptv3.status}
-            {" "}Trained on indoor rooms, so treat every label as a guess; research-only licence.
+            {scene.ptv3.domain_shift === false
+              ? " Fine-tuned railway checkpoint; research-only base licence."
+              : " Trained on indoor rooms, so treat every label as a guess; research-only licence."}
           </div>
         )}
         {(scene.unregistered_images?.length ?? 0) > 0 && (
@@ -190,17 +192,18 @@ export default function Explorer({ projectId, onBack }: { projectId: string; onB
             ] as const).map(([k,label]) => (
               <button key={k} className={"btn tiny" + (mode===k?" primary":"")} onClick={() => {
                 setMode(k);
-                if (k==='pointcloud') setLayers(l=>({...l, points:true, mesh:false, cameras:false, objects:false, ptv3:false}));
-                if (k==='mesh') setLayers(l=>({...l, points:false, mesh:true, cameras:false, objects:false, ptv3:false}));
-                if (k==='camera') setLayers(l=>({...l, points:true, mesh:false, cameras:true, objects:false, ptv3:false}));
-                if (k==='semantic') setLayers(l=>({...l, points:true, mesh:false, cameras:false, objects:true, ptv3:true}));
-                if (k==='gaussian') setLayers(l=>({...l, points:false, mesh:false, cameras:false, objects:false, ptv3:false}));
+                const hasPtv3 = scene.ptv3?.status === 'ok';
+                if (k==='pointcloud') setLayers(l=>({...l, points:true, mesh:false, cameras:false, objects:false, ptv3:false, mapanything:false, mono:false}));
+                if (k==='mesh') setLayers(l=>({...l, points:false, mesh:true, cameras:false, objects:false, ptv3:false, mapanything:false, mono:false}));
+                if (k==='camera') setLayers(l=>({...l, points:true, mesh:false, cameras:true, objects:false, ptv3:false, mapanything:false, mono:false}));
+                if (k==='semantic') setLayers(l=>({...l, points:!hasPtv3, mesh:false, cameras:false, objects:true, ptv3:hasPtv3, mapanything:false, mono:false}));
+                if (k==='gaussian') setLayers(l=>({...l, points:false, mesh:false, cameras:false, objects:false, ptv3:false, mapanything:false, mono:false}));
               }}>{label}</button>
             ))}
           </div>
           {mode === 'gaussian' ? (
             scene.gaussian_splatting?.status === 'ok' ? (
-              <GaussianSplatViewer plyUrl={api.gaussiansPlyUrl(projectId)} meta={scene.gaussian_splatting} />
+              <GaussianSplatViewer plyUrl={api.gaussiansPlyUrl(projectId)} meta={scene.gaussian_splatting} scene={scene} resetSignal={resetSignal} />
             ) : (
               <div className="panel" style={{padding:16}}>
                 <h3>3D Gaussian Splatting</h3>
@@ -208,6 +211,12 @@ export default function Explorer({ projectId, onBack }: { projectId: string; onB
                 <div className="hint">{scene.gaussian_splatting?.reason || 'Run reconstruction with Gaussian Splatting enabled (requires ATLAS_3DGS=1 and gsplat+torch CUDA). No fake splat is shown.'}</div>
               </div>
             )
+          ) : mode === 'mesh' && !scene.mesh_ply ? (
+            <div className="panel" style={{padding:16}}>
+              <h3>Surface Mesh</h3>
+              <div>Status: <b>not generated</b></div>
+              <div className="hint">No Poisson mesh was generated for this run. Re-run with High or Max preset on a valid dense MVS reconstruction to generate <code>mesh.ply</code>.</div>
+            </div>
           ) : (
           <Viewer3D
             scene={scene}

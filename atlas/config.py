@@ -90,16 +90,14 @@ def get_settings() -> Settings:
     ptv3_python = os.environ.get("ATLAS_PTV3_PY") or str(
         ptv3_venv / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
     )
-    ptv3_weights = os.environ.get(
-        "ATLAS_PTV3_WEIGHTS",
-        str(
-            models_dir
-            / "ptv3-scannet"
-            / "scannet-semseg-pt-v3m1-0-base"
-            / "model"
-            / "model_best.pth"
-        ),
-    )
+    ptv3_weights = os.environ.get("ATLAS_PTV3_WEIGHTS")
+    if not ptv3_weights:
+        candidates = [
+            models_dir / "ptv3-rail-full" / "best.pt",
+            Path(r"D:\data\models\ptv3-rail-full\best.pt"),
+            models_dir / "ptv3-scannet" / "scannet-semseg-pt-v3m1-0-base" / "model" / "model_best.pth",
+        ]
+        ptv3_weights = str(next((p for p in candidates if p.exists()), candidates[-1]))
     return Settings(
         data_root=data_root,
         colmap_binary=os.environ.get("ATLAS_COLMAP", "colmap"),

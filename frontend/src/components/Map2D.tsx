@@ -1,5 +1,6 @@
 import { useEffect, useRef } from "react";
 import { Scene, classColor } from "../lib/api";
+import { buildWorldBasis, worldToTopDown } from "../lib/coords";
 
 export default function Map2D({
   scene,
@@ -28,23 +29,44 @@ export default function Map2D({
   const robustXY = (pts: Float32Array): { lo: [number, number]; hi: [number, number] } => {
     const n = Math.floor(pts.length / 3);
     if (n < 10) {
+      const basis = buildWorldBasis(scene);
+      const a = worldToTopDown(scene.points.bounds_min, basis);
+      const b = worldToTopDown(scene.points.bounds_max, basis);
       return {
-        lo: [scene.points.bounds_min[0], scene.points.bounds_min[1]],
-        hi: [scene.points.bounds_max[0], scene.points.bounds_max[1]],
+        lo: [Math.min(a[0], b[0]), Math.min(a[1], b[1])],
+        hi: [Math.max(a[0], b[0]), Math.max(a[1], b[1])],
       };
     }
     const stride = Math.max(1, Math.floor(n / 4096));
     const xs: number[] = [];
     const ys: number[] = [];
     for (let i = 0; i < n; i += stride) {
-      xs.push(pts[i * 3]);
-      ys.push(pts[i * 3 + 1]);
+      const x = pts[i * 3];
+      const y = pts[i * 3 + 1];
+      if (!Number.isFinite(x) || !Number.isFinite(y)) continue;
+      xs.push(x);
+      ys.push(y);
     }
+    if (xs.length < 4) return { lo: [-1, -1], hi: [1, 1] };
     xs.sort((a, b) => a - b);
     ys.sort((a, b) => a - b);
-    const l = Math.floor(xs.length * 0.02);
-    const r = Math.min(xs.length - 1, Math.ceil(xs.length * 0.98));
-    return { lo: [xs[l], ys[l]], hi: [xs[r], ys[r]] };
+    const axisRange = (arr: number[]): [number, number] => {
+      const m = arr.length;
+      const p5 = arr[Math.floor(m * 0.05)];
+      const p25 = arr[Math.floor(m * 0.25)];
+      const p75 = arr[Math.min(m - 1, Math.ceil(m * 0.75))];
+      const p95 = arr[Math.min(m - 1, Math.ceil(m * 0.95))];
+      const iqr = p75 - p25;
+      if (iqr > 1e-6) {
+        const lo = Math.max(arr[0], p25 - 1.5 * iqr);
+        const hi = Math.min(arr[m - 1], p75 + 1.5 * iqr);
+        if (hi > lo) return [lo, hi];
+      }
+      return [p5, p95];
+    };
+    const [xLo, xHi] = axisRange(xs);
+    const [yLo, yHi] = axisRange(ys);
+    return { lo: [xLo, yLo], hi: [xHi, yHi] };
   };
 
   const draw = () => {
@@ -62,11 +84,14 @@ export default function Map2D({
     ctx.fillStyle = "#ffffff";
     ctx.fillRect(0, 0, w, h);
 
-    const activeData = showMapAnything && maDataRef.current && (!dataRef.current || dataRef.current.pts.length / 3 < 5000)
+    const basis = buildWorldBasis(scene);
+    const activeData = showMapAnything && maDataRef.current && (!dataRef.current || dataRef.current.pts.length / 3 < 500)
       ? maDataRef.current
       : dataRef.current;
-    const lo = activeData ? activeData.lo : [scene.points.bounds_min[0], scene.points.bounds_min[1]];
-    const hi = activeData ? activeData.hi : [scene.points.bounds_max[0], scene.points.bounds_max[1]];
+    const fallbackA = worldToTopDown(scene.points.bounds_min, basis);
+    const fallbackB = worldToTopDown(scene.points.bounds_max, basis);
+    const lo = activeData ? activeData.lo : [Math.min(fallbackA[0], fallbackB[0]), Math.min(fallbackA[1], fallbackB[1])];
+    const hi = activeData ? activeData.hi : [Math.max(fallbackA[0], fallbackB[0]), Math.max(fallbackA[1], fallbackB[1])];
     const spanX = Math.max(hi[0] - lo[0], 1e-6);
     const spanY = Math.max(hi[1] - lo[1], 1e-6);
     const pad = 26;
@@ -107,13 +132,13 @@ export default function Map2D({
 
     if (showCameras) {
       scene.cameras.forEach((cam) => {
-        const [sx, sy] = toScreen(cam.center[0], cam.center[1]);
+        const [cx, cy] = worldToTopDown(cam.center, basis);
+        const [sx, sy] = toScreen(cx, cy);
         const R = cam.rot_c2w;
-        // view direction is +Z in camera space mapped into world
-        const dirX = R[0][2];
-        const dirY = R[1][2];
+        // view direction is +Z in camera space mapped into gravity-aligned horizontal plane
+        const [dirX, dirY] = worldToTopDown([R[0][2], R[1][2], R[2][2]], basis);
         const len = Math.hypot(dirX, dirY) || 1;
-        const tip = toScreen(cam.center[0] + (dirX / len) * spanX * 0.03, cam.center[1] + (dirY / len) * spanY * 0.03);
+        const tip = toScreen(cx + (dirX / len) * spanX * 0.03, cy + (dirY / len) * spanY * 0.03);
         ctx.strokeStyle = "rgba(51,86,111,0.55)";
         ctx.beginPath();
         ctx.moveTo(sx, sy);
@@ -128,7 +153,8 @@ export default function Map2D({
 
     if (showObjects) {
       scene.objects.forEach((obj) => {
-        const [sx, sy] = toScreen(obj.centroid[0], obj.centroid[1]);
+        const [ox2, oy2] = worldToTopDown(obj.centroid, basis);
+        const [sx, sy] = toScreen(ox2, oy2);
         const selected = obj.id === selectedId;
         const color = classColor(obj.class_name);
         ctx.beginPath();
@@ -164,11 +190,17 @@ export default function Map2D({
     const pts = new Float32Array(count * 3);
     const cols = new Uint8Array(count * 3);
     const dv = new DataView(buf);
+    const basis = buildWorldBasis(scene);
+    const rx = basis.right.x, ry = basis.right.y, rz = basis.right.z;
+    const fx = basis.forward.x, fy = basis.forward.y, fz = basis.forward.z;
     for (let i = 0; i < count; i++) {
       const o = i * stride;
-      pts[i * 3] = dv.getFloat32(o, true);
-      pts[i * 3 + 1] = dv.getFloat32(o + 4, true);
-      pts[i * 3 + 2] = dv.getFloat32(o + 8, true);
+      const x = dv.getFloat32(o, true);
+      const y = dv.getFloat32(o + 4, true);
+      const z = dv.getFloat32(o + 8, true);
+      pts[i * 3] = rx * x + ry * y + rz * z;
+      pts[i * 3 + 1] = fx * x + fy * y + fz * z;
+      pts[i * 3 + 2] = 0;
       cols[i * 3] = dv.getUint8(o + 12);
       cols[i * 3 + 1] = dv.getUint8(o + 13);
       cols[i * 3 + 2] = dv.getUint8(o + 14);
@@ -203,7 +235,7 @@ export default function Map2D({
       cancelled = true;
       ro.disconnect();
     };
-  }, [pointsUrl, mapanythingUrl]);
+  }, [pointsUrl, mapanythingUrl, scene]);
 
   useEffect(() => {
     draw();
@@ -216,11 +248,13 @@ export default function Map2D({
     const mx = ev.clientX - rect.left;
     const my = ev.clientY - rect.top;
     const { scale, ox, oy, h, lo } = viewRef.current;
+    const basis = buildWorldBasis(scene);
     let best: string | null = null;
     let bestDist = 14;
     scene.objects.forEach((obj) => {
-      const sx = ox + (obj.centroid[0] - lo[0]) * scale;
-      const sy = h - (oy + (obj.centroid[1] - lo[1]) * scale);
+      const [ox2, oy2] = worldToTopDown(obj.centroid, basis);
+      const sx = ox + (ox2 - lo[0]) * scale;
+      const sy = h - (oy + (oy2 - lo[1]) * scale);
       const d = Math.hypot(sx - mx, sy - my);
       if (d < bestDist) {
         bestDist = d;

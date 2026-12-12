@@ -395,12 +395,26 @@ def main() -> None:
             mu_rs = rot_src.mean(axis=0)
             mu_t = targets.mean(axis=0)
             var_rs = float(((rot_src - mu_rs) ** 2).sum())
-            scale = float(((targets - mu_t) * (rot_src - mu_rs)).sum() / var_rs) if var_rs > 1e-9 else (target_scale_est / source_extent)
-            scale = max(scale, 1e-4)
+            # If COLMAP collapsed the selected camera centres onto one point,
+            # Umeyama scale shrinks MapAnything down to millimeters. Keep
+            # MapAnything's own metric scale (scale=1.0) in that case.
+            target_med_spread = float(np.median(np.linalg.norm(targets - np.median(targets, axis=0), axis=1)))
+            degenerate_track = (var_rs <= 1e-9) or (target_med_spread < 0.02 * source_extent)
+            if degenerate_track:
+                scale = 1.0
+                align_note = "COLMAP camera track degenerate; rotation-aligned at MapAnything metric scale"
+            else:
+                scale = float(((targets - mu_t) * (rot_src - mu_rs)).sum() / var_rs)
+                if scale < 0.02 or scale > 50.0:
+                    scale = 1.0
+                    align_note = "fitted scale out of bounds; kept MapAnything metric scale"
+                else:
+                    align_note = "rigid alignment to the solved camera track; scale is fitted, not measured"
             trans = mu_t - scale * mu_rs
             residual = float(np.sqrt((((rot_src * scale + trans) - targets) ** 2).sum(axis=1).mean()))
         else:
             scale, rot, trans, residual = _umeyama(source, targets)
+            align_note = "rigid alignment to the solved camera track; scale is fitted, not measured"
         points = (points.astype(np.float64) * scale) @ rot.T + trans
         alignment = {
             "status": "ok",
@@ -411,7 +425,7 @@ def main() -> None:
             # sparse cloud fixes the unit. Relative to the camera-track extent it
             # says how well the fit really sits, and that is what gets shown.
             "rms_relative": float(residual / max(targets_extent, 1e-9)),
-            "note": "rigid alignment to the solved camera track; scale is fitted, not measured",
+            "note": align_note,
         }
 
     out_ply = Path(spec["out_ply"])

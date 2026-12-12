@@ -295,20 +295,29 @@ def trim_outliers(
     points: np.ndarray,
     colours: np.ndarray,
     sparse: np.ndarray,
-    percentile: float = 97.0,
+    percentile: float = 95.0,
 ) -> tuple[np.ndarray, np.ndarray, int]:
     """Drop points far from the core of the proven cloud.
 
-    Triangulation occasionally slips a point metres off the object while keeping a
-    low reprojection error, and a handful of such points stretch the bounds enough
-    that the regular filters lose the real surface. Distance is measured from the
-    proven points, so the trim follows the geometry rather than the outliers.
+    Triangulation occasionally slips a point (or small stray cluster) metres off
+    the object while keeping a low reprojection error, and even 2-3% such points
+    stretch the bounds enough that regular filters and camera framing fail.
     """
     if len(points) == 0 or len(sparse) == 0:
         return points, colours, 0
     centre = np.median(sparse, axis=0)
     reach = np.linalg.norm(sparse - centre, axis=1)
-    limit = float(np.percentile(reach, percentile)) * 1.25
+    pct_limit = float(np.percentile(reach, percentile)) * 1.35
+    if len(reach) >= 20:
+        med = float(np.median(reach))
+        mad = float(np.median(np.abs(reach - med))) * 1.4826
+        if mad > 1e-9 and med > 1e-9:
+            mad_limit = med + max(mad * 5.0, med * 1.5)
+            limit = min(pct_limit, mad_limit)
+        else:
+            limit = pct_limit
+    else:
+        limit = pct_limit
     distance = np.linalg.norm(points - centre, axis=1)
-    keep = distance <= limit
+    keep = distance <= max(limit, 1e-9)
     return points[keep], colours[keep], int((~keep).sum())

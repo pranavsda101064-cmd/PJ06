@@ -147,7 +147,12 @@ class Sam2Segmenter:
             original_sizes=[[height, width]],
             reshaped_input_sizes=[[inputs["pixel_values"].shape[-2], inputs["pixel_values"].shape[-1]]],
         )[0]
-        masks = np.asarray(masks).reshape(len(boxes), height, width) > 0.0
+        arr = np.asarray(masks)
+        if arr.ndim == 4:
+            arr = arr[:, 0]
+        elif arr.ndim == 2:
+            arr = arr[None, ...]
+        masks = arr[: len(boxes)] > 0.0
         return [np.asarray(m, dtype=bool) for m in masks]
 
 
