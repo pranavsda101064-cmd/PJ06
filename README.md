@@ -33,6 +33,34 @@ See the full gallery in [docs/screenshots/locomotive_walkaround/README.md](docs/
 
 ---
 
+## Live Showcase — House Playroom (`high` preset)
+
+Captured from `House Playroom` (`50` indoor photographs, `exhaustive` matcher):
+
+| Metric | Verified Result |
+|---|---|
+| **Registered Cameras** | `45 / 50` (`0.471 px` mean reprojection error) |
+| **Sparse / Dense Geometry** | `3,925` sparse -> `784,027` fused MVS -> **`611,464`** filtered points + Poisson mesh |
+| **3D Gaussian Splatting** | **`500,000`** primitives (`SH-DC RGB`, `PSNR: 14.4972`) |
+| **MapAnything Prediction** | **`320,132`** predicted points (`0.63%` camera-span fit residual) |
+| **Depth Anything V2 Fill** | **`98,054`** unseen-region fill points (`5` fitted views) |
+| **PTv3 Semantics** | **`200,000`** points labelled (`SemanticRail3D`, 7-class) |
+| **3D Object Detection** | **`50`** 3D objects (`shelf`, `toy`, `tv`, `table`, `couch`, `chair`, `lamp`) |
+
+| Reconstruction Mode | Preview (3D Spatial View + Top-Down 2D Map) |
+|---|---|
+| **Point Cloud** (`Reconstructed points`) | ![Point Cloud](docs/screenshots/house_playroom/01_point_cloud.png) |
+| **Surface Mesh** (`Mesh surface`) | ![Mesh Surface](docs/screenshots/house_playroom/02_mesh.png) |
+| **Camera Geometry** (`45` frustums) | ![Camera Geometry](docs/screenshots/house_playroom/03_camera_geometry.png) |
+| **Semantic 3D** (`PTv3` + `50` `3D Objects`) | ![Semantic 3D](docs/screenshots/house_playroom/04_semantic_3d.png) |
+| **3D Gaussian Splatting** (`500,000` splats) | ![Gaussian Splatting](docs/screenshots/house_playroom/05_gaussian_splatting.png) |
+| **MapAnything Prediction** (standalone) | ![MapAnything Prediction](docs/screenshots/house_playroom/06_mapanything_prediction.png) |
+| **Combined Layers** (all 6 overlays) | ![Combined Layers](docs/screenshots/house_playroom/07_combined_layers.png) |
+
+See the full gallery in [docs/screenshots/house_playroom/README.md](docs/screenshots/house_playroom/README.md).
+
+---
+
 ## Core Principles
 
 - **Edge only.** No cloud calls, no live camera streams, no external telemetry sensors.
